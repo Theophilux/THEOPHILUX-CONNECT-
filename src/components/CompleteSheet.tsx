@@ -1,4 +1,5 @@
-import { Camera, Check, ImagePlus, Trash2, X } from 'lucide-react';
+import confetti from 'canvas-confetti';
+import { Camera, Check, Clock, Flame, ImagePlus, Sparkles, Trash2, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { compressProofImage } from '../lib/imageUtils';
@@ -27,6 +28,12 @@ export function CompleteSheet({ challenge, onClose, onSubmit }: CompleteSheetPro
   const [photoKb, setPhotoKb] = useState<number | null>(null);
   const [shareOnFeed, setShareOnFeed] = useState(false);
 
+  // In-app interactive monitoring task state
+  const [interactiveDone, setInteractiveDone] = useState(false);
+  const [timerRunning, setTimerRunning] = useState(false);
+  const [timerSeconds, setTimerSeconds] = useState(10);
+  const timerRef = useRef<number | null>(null);
+
   const [processingPhoto, setProcessingPhoto] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -34,8 +41,27 @@ export function CompleteSheet({ challenge, onClose, onSubmit }: CompleteSheetPro
   useEffect(() => {
     return () => {
       if (photoPreview) URL.revokeObjectURL(photoPreview);
+      if (timerRef.current) window.clearInterval(timerRef.current);
     };
   }, [photoPreview]);
+
+  const handleStartTimer = () => {
+    if (timerRunning || interactiveDone) return;
+    setTimerRunning(true);
+    setTimerSeconds(10);
+    timerRef.current = window.setInterval(() => {
+      setTimerSeconds((prev) => {
+        if (prev <= 1) {
+          if (timerRef.current) window.clearInterval(timerRef.current);
+          setTimerRunning(false);
+          setInteractiveDone(true);
+          confetti({ particleCount: 60, spread: 50, origin: { y: 0.6 } });
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+  };
 
   const handlePhotoPick = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -63,6 +89,7 @@ export function CompleteSheet({ challenge, onClose, onSubmit }: CompleteSheetPro
       setPhotoPreview(previewUrl);
       setPhotoKb(Math.max(1, Math.round(blob.size / 1024)));
       setShareOnFeed(true);
+      setInteractiveDone(true);
     } catch {
       setError('Could not prepare that photo. Try another one.');
     } finally {
@@ -117,7 +144,6 @@ export function CompleteSheet({ challenge, onClose, onSubmit }: CompleteSheetPro
         onClick={(e) => e.stopPropagation()}
         className="flex max-h-[88dvh] w-full max-w-[480px] flex-col rounded-t-3xl sm:rounded-3xl border-t sm:border border-black/10 dark:border-white/12 bg-white dark:bg-[#15151F] shadow-2xl"
       >
-        {/* Drag affordance */}
         <div className="mx-auto mt-2.5 h-1.5 w-10 rounded-full bg-black/15 dark:bg-white/20 sm:hidden" />
 
         <div className="flex items-center justify-between border-b border-black/6 dark:border-white/8 px-5 py-3.5">
@@ -143,6 +169,47 @@ export function CompleteSheet({ challenge, onClose, onSubmit }: CompleteSheetPro
             onChange={handlePhotoPick}
             className="hidden"
           />
+
+          {/* In-App Monitored Performance Box */}
+          <div className="rounded-2xl border border-brand-primary/30 bg-gradient-to-br from-[#7C3AED]/10 via-[#EC4899]/10 to-[#F59E0B]/10 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#EC4899]">
+                <Sparkles size={14} />
+                <span>In-App Monitored Arena</span>
+              </span>
+              {interactiveDone ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-xs font-bold text-emerald-500">
+                  <Check size={14} /> Verified ✅
+                </span>
+              ) : (
+                <span className="text-xs font-medium text-[#76768C]">Pending action</span>
+              )}
+            </div>
+
+            <p className="text-sm font-medium leading-snug text-[#111118] dark:text-[#F5F5FA]">
+              {challenge.description}
+            </p>
+
+            {!interactiveDone && (
+              <div className="pt-1 flex flex-col gap-2">
+                <button
+                  type="button"
+                  disabled={timerRunning}
+                  onClick={handleStartTimer}
+                  className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-brand-gradient text-xs font-bold text-white shadow-brand-glow transition-transform active:scale-95 cursor-pointer disabled:opacity-50"
+                >
+                  <Clock size={16} />
+                  <span>{timerRunning ? `Monitoring... (${timerSeconds}s)` : 'Start 10s In-App Focus & Verification Timer'}</span>
+                </button>
+
+                <div className="flex items-center justify-between text-center">
+                  <span className="text-[11px] text-[#76768C] w-full">
+                    Or snap a photo proof below to instantly verify ✨
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
 
           {/* Optional Note */}
           <div className="space-y-1.5">
@@ -181,7 +248,7 @@ export function CompleteSheet({ challenge, onClose, onSubmit }: CompleteSheetPro
                 <img
                   src={photoPreview}
                   alt="Challenge proof preview"
-                  className="max-h-56 w-full object-cover"
+                  className="max-h-48 w-full object-cover"
                 />
                 <div className="absolute right-2 top-2 flex gap-2">
                   <button

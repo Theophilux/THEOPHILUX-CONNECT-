@@ -1,4 +1,4 @@
-import { ArrowUp, Crown, Loader2, RefreshCw, Search, Video } from 'lucide-react';
+import { ArrowUp, Crown, Loader2, Menu, RefreshCw, Search, Video } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useRef, useState, type TouchEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -70,6 +70,7 @@ export function Home() {
   } | null>(null);
   const [storiesRefreshTick, setStoriesRefreshTick] = useState(0);
   const [activeCommentsPost, setActiveCommentsPost] = useState<FeedPost | null>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
 
   // Pull-to-refresh state
   const touchStartYRef = useRef<number | null>(null);
@@ -176,6 +177,76 @@ export function Home() {
                 <span aria-hidden="true">💘</span>
               </button>
             )}
+
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setMoreMenuOpen((p) => !p)}
+                aria-label="More menu"
+                title="More Features"
+                className="flex h-11 w-11 items-center justify-center rounded-full text-[#111118] dark:text-[#F5F5FA] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+              >
+                <Menu size={21} />
+              </button>
+
+              {moreMenuOpen && (
+                <>
+                  <div
+                    className="fixed inset-0 z-20"
+                    onClick={() => setMoreMenuOpen(false)}
+                    aria-hidden="true"
+                  />
+                  <div className="absolute right-0 top-12 z-30 w-52 overflow-hidden rounded-2xl border border-black/10 dark:border-white/12 bg-white dark:bg-[#15151F] shadow-2xl py-2 space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        navigate('/dating');
+                      }}
+                      className="flex min-h-[44px] w-full items-center gap-3 px-4 text-sm font-semibold hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
+                    >
+                      <span className="text-lg">💘</span>
+                      <span>Dating 18+ 💘</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        navigate('/reels');
+                      }}
+                      className="flex min-h-[44px] w-full items-center gap-3 px-4 text-sm font-semibold hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
+                    >
+                      <Video size={17} className="text-[#EC4899]" />
+                      <span>Reels Feed</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        navigate('/challenges?tab=games');
+                      }}
+                      className="flex min-h-[44px] w-full items-center gap-3 px-4 text-sm font-semibold hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
+                    >
+                      <span className="text-lg">🎮</span>
+                      <span>Squad Games &amp; Trivia</span>
+                    </button>
+                    {hasAdminAccess && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          navigate('/games/caption-this?tab=admin');
+                        }}
+                        className="flex min-h-[44px] w-full items-center gap-3 px-4 text-sm font-semibold text-[#F59E0B] hover:bg-[#F59E0B]/10 cursor-pointer"
+                      >
+                        <Crown size={17} />
+                        <span>Admin Studio</span>
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         </header>
 

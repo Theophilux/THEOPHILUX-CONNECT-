@@ -7,7 +7,7 @@ import { GradientButton } from '../../components/GradientButton';
 import { MobileShell } from '../../components/MobileShell';
 import { SendToFriendSheet } from '../../components/SendToFriendSheet';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
-import type { GamePromptItem } from '../../lib/types';
+import { WYR_200_LIST, type WyrItem } from '../../lib/wyr200';
 
 const REACTIONS = [
   'Bold choice! 🔥',
@@ -33,7 +33,7 @@ export function WouldYouRather() {
 
   const [gameId, setGameId] = useState(paramGameId);
   const [gameName, setGameName] = useState('Would You Rather');
-  const [prompts, setPrompts] = useState<GamePromptItem[]>([]);
+  const [prompts, setPrompts] = useState<WyrItem[]>(WYR_200_LIST);
   const [index, setIndex] = useState(0);
   const [selectedSide, setSelectedSide] = useState<0 | 1 | null>(null);
   const [reactionText, setReactionText] = useState<string>('');
@@ -44,44 +44,54 @@ export function WouldYouRather() {
   const [topPlayersOpen, setTopPlayersOpen] = useState(false);
 
   const loadPrompts = useCallback(async () => {
-    if (!isSupabaseConfigured) {
-      setLoading(false);
-      return;
-    }
-
     setLoading(true);
     setError(null);
     try {
       let resolvedId = paramGameId;
       let resolvedName = 'Would You Rather';
-      const { data: gamesData } = await supabase.from('games').select('id, name');
-      const matched = ((gamesData ?? []) as Array<{ id: string; name: string }>).find(
-        (g) =>
-          (resolvedId && String(g.id) === resolvedId) ||
-          g.name.toLowerCase().includes('rather') ||
-          g.name.toLowerCase().includes('wyr')
-      );
-      if (matched) {
-        resolvedId = String(matched.id);
-        resolvedName = matched.name;
+
+      if (isSupabaseConfigured) {
+        const { data: gamesData } = await supabase.from('games').select('id, name');
+        const matched = ((gamesData ?? []) as Array<{ id: string; name: string }>).find(
+          (g) =>
+            (resolvedId && String(g.id) === resolvedId) ||
+            g.name.toLowerCase().includes('rather') ||
+            g.name.toLowerCase().includes('wyr')
+        );
+        if (matched) {
+          resolvedId = String(matched.id);
+          resolvedName = matched.name;
+        }
+
+        const { data: dbData } = await supabase
+          .from('game_prompts')
+          .select('id, prompt, options')
+          .eq('kind', 'wyr');
+
+        const dbList = ((dbData ?? []) as any[])
+          .filter((r) => Array.isArray(r.options) && r.options.length >= 2)
+          .map((r) => ({
+            id: String(r.id),
+            prompt: String(r.prompt || 'Would you rather...'),
+            options: [String(r.options[0]), String(r.options[1])] as [string, string],
+          }));
+
+        if (dbList.length > 0) {
+          setPrompts(shuffleArray([...WYR_200_LIST, ...dbList]));
+        } else {
+          setPrompts(shuffleArray(WYR_200_LIST));
+        }
+      } else {
+        setPrompts(shuffleArray(WYR_200_LIST));
       }
+
       setGameId(resolvedId);
       setGameName(resolvedName);
-
-      let query = supabase
-        .from('game_prompts')
-        .select('id, game_id, kind, prompt, options, answer')
-        .eq('kind', 'wyr');
-      if (resolvedId) query = query.eq('game_id', resolvedId);
-
-      const { data, error: pErr } = await query;
-      if (pErr) throw pErr;
-
-      setPrompts(shuffleArray((data ?? []) as GamePromptItem[]));
       setIndex(0);
       setSelectedSide(null);
     } catch {
       setError('Could not load Would You Rather cards right now.');
+      setPrompts(shuffleArray(WYR_200_LIST));
     } finally {
       setLoading(false);
     }
@@ -156,7 +166,7 @@ export function WouldYouRather() {
                   {current.prompt || 'Would you rather...'}
                 </p>
                 <p className="text-xs text-[#76768C] dark:text-[#9898B0] tabular-nums">
-                  Card {index + 1} of {prompts.length}
+                  Card {index + 1} of {prompts.length} (200+ Unique Dilemmas)
                 </p>
               </div>
 

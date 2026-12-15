@@ -14,8 +14,10 @@ import { Dating } from './pages/Dating';
 import { CaptionThis } from './pages/games/CaptionThis';
 import { EmojiGuess } from './pages/games/EmojiGuess';
 import { GuessFootballer } from './pages/games/GuessFootballer';
+import { NeverHaveIEver } from './pages/games/NeverHaveIEver';
 import { ShengQuiz } from './pages/games/ShengQuiz';
 import { TapBattle } from './pages/games/TapBattle';
+import { TriviaMaster } from './pages/games/TriviaMaster';
 import { TruthOrDare } from './pages/games/TruthOrDare';
 import { WouldYouRather } from './pages/games/WouldYouRather';
 import { Home } from './pages/Home';
@@ -197,6 +199,22 @@ function AppRoutes() {
         element={
           <RequireAuth>
             <CaptionThis />
+          </RequireAuth>
+        }
+      />
+      <Route
+        path="/games/never-have-i-ever"
+        element={
+          <RequireAuth>
+            <NeverHaveIEver />
+          </RequireAuth>
+        }
+      />
+      <Route
+        path="/games/trivia-master"
+        element={
+          <RequireAuth>
+            <TriviaMaster />
           </RequireAuth>
         }
       />

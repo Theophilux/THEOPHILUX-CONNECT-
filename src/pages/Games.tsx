@@ -9,6 +9,8 @@ import type { GameItem } from '../lib/types';
 export function resolveGamePath(game: Pick<GameItem, 'id' | 'name'>): string {
   const key = `${game.id} ${game.name}`.toLowerCase();
   if (key.includes('caption')) return '/games/caption-this';
+  if (key.includes('never') || key.includes('ever')) return '/games/never-have-i-ever';
+  if (key.includes('trivia') || key.includes('master')) return '/games/trivia-master';
   if (key.includes('footballer') || key.includes('soccer')) return '/games/guess-footballer';
   if (key.includes('truth')) return '/games/truth-or-dare';
   if (key.includes('rather') || key.includes('wyr')) return '/games/would-you-rather';
@@ -71,6 +73,26 @@ export function Games() {
           description:
             'Write the funniest caption for the picture, beat the deadline, and win community votes.',
           icon: '💬',
+          best_score: null,
+        });
+      }
+
+      if (!mapped.some((g) => g.name.toLowerCase().includes('never'))) {
+        mapped.push({
+          id: 'never-have-i-ever',
+          name: 'Never Have I Ever 🔥',
+          description: 'Confess funny secrets, answer spicy dilemmas, and challenge your squad.',
+          icon: '🔥',
+          best_score: null,
+        });
+      }
+
+      if (!mapped.some((g) => g.name.toLowerCase().includes('trivia'))) {
+        mapped.push({
+          id: 'trivia-master',
+          name: 'Trivia Master 🧠',
+          description: 'Test your knowledge on Kenya, geography, and pop culture.',
+          icon: '🧠',
           best_score: null,
         });
       }

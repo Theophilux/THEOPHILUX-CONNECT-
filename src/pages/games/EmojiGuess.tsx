@@ -9,12 +9,13 @@ import { GradientButton } from '../../components/GradientButton';
 import { MobileShell } from '../../components/MobileShell';
 import { SendToFriendSheet } from '../../components/SendToFriendSheet';
 import { useAuth } from '../../hooks/useAuth';
+import { EMOJI_200_LIST, type EmojiPrompt } from '../../lib/emoji200';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
-import type { GameLeaderboardEntry, GamePromptItem } from '../../lib/types';
+import type { GameLeaderboardEntry } from '../../lib/types';
 
-const ROUND_COUNT = 5;
+const ROUND_COUNT = 10;
 
-function pickRandomRounds(all: GamePromptItem[], count: number): GamePromptItem[] {
+function pickRandomRounds(all: EmojiPrompt[], count: number): EmojiPrompt[] {
   const copy = [...all];
   for (let i = copy.length - 1; i > 0; i -= 1) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -31,8 +32,8 @@ export function EmojiGuess() {
 
   const [gameId, setGameId] = useState(paramGameId);
   const [gameName, setGameName] = useState('Emoji Guess');
-  const [allPrompts, setAllPrompts] = useState<GamePromptItem[]>([]);
-  const [rounds, setRounds] = useState<GamePromptItem[]>([]);
+  const [allPrompts, setAllPrompts] = useState<EmojiPrompt[]>(EMOJI_200_LIST);
+  const [rounds, setRounds] = useState<EmojiPrompt[]>([]);
   const [roundIdx, setRoundIdx] = useState(0);
 
   const [guess, setGuess] = useState('');
@@ -51,7 +52,7 @@ export function EmojiGuess() {
   const [topPlayersOpen, setTopPlayersOpen] = useState(false);
 
   const loadGame = useCallback(async () => {
-    if (!user || !isSupabaseConfigured) {
+    if (!user) {
       setLoading(false);
       return;
     }
@@ -61,59 +62,66 @@ export function EmojiGuess() {
     try {
       let resolvedId = paramGameId;
       let resolvedName = 'Emoji Guess';
-      const { data: gamesData } = await supabase.from('games').select('id, name');
-      const matched = ((gamesData ?? []) as Array<{ id: string; name: string }>).find(
-        (g) =>
-          (resolvedId && String(g.id) === resolvedId) ||
-          g.name.toLowerCase().includes('emoji')
-      );
-      if (matched) {
-        resolvedId = String(matched.id);
-        resolvedName = matched.name;
+
+      if (isSupabaseConfigured) {
+        const { data: gamesData } = await supabase.from('games').select('id, name');
+        const matched = ((gamesData ?? []) as Array<{ id: string; name: string }>).find(
+          (g) =>
+            (resolvedId && String(g.id) === resolvedId) ||
+            g.name.toLowerCase().includes('emoji')
+        );
+        if (matched) {
+          resolvedId = String(matched.id);
+          resolvedName = matched.name;
+        }
+
+        const { data: promptRows } = await supabase
+          .from('game_prompts')
+          .select('id, prompt, answer')
+          .eq('kind', 'emoji');
+
+        const dbList = (promptRows ?? []).map((r: any) => ({
+          id: String(r.id),
+          prompt: String(r.prompt),
+          answer: String(r.answer),
+        })) as EmojiPrompt[];
+
+        if (dbList.length >= 10) {
+          // Combine or use EMOJI_200_LIST + dbList without duplicates
+          const combined = [...EMOJI_200_LIST, ...dbList];
+          setAllPrompts(combined);
+        }
+
+        if (resolvedId) {
+          const { data: scoreRows } = await supabase
+            .from('game_scores')
+            .select('score')
+            .eq('game_id', resolvedId)
+            .eq('user_id', user.id);
+
+          const maxPrev = ((scoreRows ?? []) as Array<{ score: number }>).reduce(
+            (max, r) => Math.max(max, Number(r.score ?? 0)),
+            0
+          );
+          setPersonalBest(maxPrev);
+        }
       }
+
       setGameId(resolvedId);
       setGameName(resolvedName);
-
-      let promptQuery = supabase
-        .from('game_prompts')
-        .select('id, game_id, kind, prompt, options, answer')
-        .eq('kind', 'emoji');
-      if (resolvedId) promptQuery = promptQuery.eq('game_id', resolvedId);
-
-      const [{ data: promptRows, error: pErr }, { data: scoreRows }] = await Promise.all([
-        promptQuery,
-        resolvedId
-          ? supabase
-              .from('game_scores')
-              .select('score')
-              .eq('game_id', resolvedId)
-              .eq('user_id', user.id)
-          : Promise.resolve({ data: [] }),
-      ]);
-
-      if (pErr) throw pErr;
-
-      const list = (promptRows ?? []) as GamePromptItem[];
-      setAllPrompts(list);
-      setRounds(pickRandomRounds(list, ROUND_COUNT));
+      setRounds(pickRandomRounds(allPrompts.length > 0 ? allPrompts : EMOJI_200_LIST, ROUND_COUNT));
       setRoundIdx(0);
       setRawScore(0);
       setGuess('');
       setHintUsed(false);
       setRoundResult(null);
       setFinished(false);
-
-      const maxPrev = ((scoreRows ?? []) as Array<{ score: number }>).reduce(
-        (max, r) => Math.max(max, Number(r.score ?? 0)),
-        0
-      );
-      setPersonalBest(maxPrev);
     } catch {
       setError('Could not load Emoji Guess right now.');
     } finally {
       setLoading(false);
     }
-  }, [paramGameId, user]);
+  }, [paramGameId, user, allPrompts]);
 
   useEffect(() => {
     loadGame();
@@ -296,7 +304,7 @@ export function EmojiGuess() {
             <div className="flex flex-1 flex-col justify-between space-y-5">
               <div className="flex items-center justify-between text-xs font-semibold tabular-nums">
                 <span className="text-[#76768C] dark:text-[#9898B0]">
-                  Round {roundIdx + 1} / {rounds.length}
+                  Round {roundIdx + 1} / {rounds.length} (200+ Unique Puzzles)
                 </span>
                 <span className="text-[#F59E0B] font-bold">Score: {displayScore}</span>
               </div>
