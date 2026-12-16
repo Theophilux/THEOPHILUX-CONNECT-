@@ -1,8 +1,8 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 // Paste your Supabase Project URL and anon public key below (or set VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY).
-const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || 'PASTE_URL_HERE';
-const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || 'PASTE_ANON_KEY_HERE';
+const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || 'https://ifzhzahchbssmqzkkclp.supabase.co';
+const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || 'sb_publishable_42p6GjkF2uiDWcRHtU2a2A_MGj_qTrM';
 
 export const isSupabaseConfigured =
   Boolean(SUPABASE_URL) &&
