@@ -1,43 +1,66 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { computeKenyaStreak, getBadgesForCount, getLevelInfo, toKenyaDateKey } from '../lib/levels';
+import { getCached, setCached } from '../lib/cache';
+import { computeKenyaStreak, getBadgesForCount, getLevelInfo } from '../lib/levels';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { useAuth } from './useAuth';
 
+interface XpCachePayload {
+  dates: string[];
+  count: number;
+}
+const XP_CACHE_MAX_AGE = 10 * 60 * 1000;
+
+export function notifyXpRefresh() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('tc:xp-refresh'));
+  }
+}
+
 export function useXP() {
   const { user, profile, refreshProfile } = useAuth();
+  const cachedInit = user ? getCached<XpCachePayload>(`xp_${user.id}`, XP_CACHE_MAX_AGE) : null;
 
-  const [submissionDates, setSubmissionDates] = useState<string[]>([]);
-  const [completedCount, setCompletedCount] = useState<number>(0);
-  const [optimisticXpBump, setOptimisticXpBump] = useState<number>(0);
-  const [baseProfileXp, setBaseProfileXp] = useState<number>(Number(profile?.xp ?? 0));
-  const [loading, setLoading] = useState<boolean>(true);
+  const [approvedDates, setApprovedDates] = useState<string[]>(() => cachedInit?.dates ?? []);
+  const [completedCount, setCompletedCount] = useState<number>(() => cachedInit?.count ?? 0);
+  const [loading, setLoading] = useState<boolean>(!cachedInit);
 
-  useEffect(() => {
-    const serverXp = Number(profile?.xp ?? 0);
-    setBaseProfileXp(serverXp);
-    setOptimisticXpBump(0);
-  }, [profile?.xp]);
-
-  const fetchSubmissions = useCallback(async () => {
+  const fetchApprovedChallenges = useCallback(async () => {
     if (!user || !isSupabaseConfigured) {
-      setSubmissionDates([]);
+      setApprovedDates([]);
       setCompletedCount(0);
       setLoading(false);
       return;
     }
 
-    setLoading(true);
+    const cached = getCached<XpCachePayload>(`xp_${user.id}`, XP_CACHE_MAX_AGE);
+    if (cached) {
+      setApprovedDates(cached.dates);
+      setCompletedCount(cached.count);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+
     try {
+      // Streak and challenge count only count challenges approved by a friend
       const { data, error } = await supabase
-        .from('challenge_submissions')
-        .select('challenge_id, created_at')
-        .eq('user_id', user.id)
-        .order('created_at', { ascending: false });
+        .from('my_assignments')
+        .select('id, completed_at, reviewed_at, created_at')
+        .eq('to_user', user.id)
+        .eq('status', 'completed')
+        .order('completed_at', { ascending: false });
 
       if (error) throw error;
-      const rows = (data ?? []) as Array<{ challenge_id: string; created_at: string }>;
+      const rows = (data ?? []) as Array<{
+        id: string;
+        completed_at: string | null;
+        reviewed_at: string | null;
+        created_at: string;
+      }>;
+      const dates = rows.map((r) => String(r.completed_at || r.reviewed_at || r.created_at));
       setCompletedCount(rows.length);
-      setSubmissionDates(rows.map((r) => String(r.created_at)));
+      setApprovedDates(dates);
+      setCached<XpCachePayload>(`xp_${user.id}`, { dates, count: rows.length });
     } catch {
       // Keep prior state silently if transient
     } finally {
@@ -46,50 +69,28 @@ export function useXP() {
   }, [user]);
 
   useEffect(() => {
-    fetchSubmissions();
-  }, [fetchSubmissions]);
+    fetchApprovedChallenges();
+  }, [fetchApprovedChallenges]);
 
-  const xp = useMemo(
-    () => Math.max(0, baseProfileXp + optimisticXpBump),
-    [baseProfileXp, optimisticXpBump]
-  );
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onRefresh = () => {
+      void Promise.all([refreshProfile(), fetchApprovedChallenges()]);
+    };
+    window.addEventListener('tc:xp-refresh', onRefresh);
+    return () => {
+      window.removeEventListener('tc:xp-refresh', onRefresh);
+    };
+  }, [fetchApprovedChallenges, refreshProfile]);
 
+  const xp = useMemo(() => Math.max(0, Number(profile?.xp ?? 0) || 0), [profile?.xp]);
   const levelInfo = useMemo(() => getLevelInfo(xp), [xp]);
-  const streak = useMemo(() => computeKenyaStreak(submissionDates), [submissionDates]);
+  const streak = useMemo(() => computeKenyaStreak(approvedDates), [approvedDates]);
   const badges = useMemo(() => getBadgesForCount(completedCount), [completedCount]);
 
-  const applyOptimisticCompletion = useCallback(
-    (xpGained: number) => {
-      const prevLevel = getLevelInfo(xp).level;
-      const nextXp = xp + Math.max(0, xpGained);
-      const nextLevel = getLevelInfo(nextXp).level;
-
-      setOptimisticXpBump((prev) => prev + Math.max(0, xpGained));
-      setCompletedCount((prev) => prev + 1);
-
-      const nowIso = new Date().toISOString();
-      const todayKey = toKenyaDateKey(nowIso);
-      setSubmissionDates((prev) => {
-        if (prev.some((ts) => toKenyaDateKey(ts) === todayKey)) {
-          return prev;
-        }
-        return [nowIso, ...prev];
-      });
-
-      void Promise.all([refreshProfile(), fetchSubmissions()]);
-
-      return {
-        leveledUp: nextLevel > prevLevel,
-        newLevel: nextLevel,
-        nextXp,
-      };
-    },
-    [fetchSubmissions, refreshProfile, xp]
-  );
-
   const refresh = useCallback(async () => {
-    await Promise.all([refreshProfile(), fetchSubmissions()]);
-  }, [fetchSubmissions, refreshProfile]);
+    await Promise.all([refreshProfile(), fetchApprovedChallenges()]);
+  }, [fetchApprovedChallenges, refreshProfile]);
 
   return {
     xp,
@@ -98,7 +99,6 @@ export function useXP() {
     completedCount,
     badges,
     loading,
-    applyOptimisticCompletion,
     refresh,
   };
 }

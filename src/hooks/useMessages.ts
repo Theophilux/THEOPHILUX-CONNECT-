@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
-import type { ChatMessage } from '../lib/types';
+import type { ChatMessage, MessageReaction } from '../lib/types';
 import { useAuth } from './useAuth';
 import { notifyInboxRefresh } from './useConversations';
 import { useToast } from './useToast';
 
 const PAGE_SIZE = 30;
+const MESSAGE_SELECT =
+  'id, conversation_id, sender_id, body, media_url, reply_to, audio_url, audio_seconds, story_id, post_id, edited_at, created_at';
 
 interface UseMessagesOptions {
   conversationId: string;
@@ -17,6 +19,7 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
   const { showToast } = useToast();
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [reactionsByMsg, setReactionsByMsg] = useState<Record<string, MessageReaction[]>>({});
   const [loading, setLoading] = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasMoreOlder, setHasMoreOlder] = useState(false);
@@ -25,8 +28,42 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
   const messagesRef = useRef<ChatMessage[]>(messages);
   messagesRef.current = messages;
 
+  const reactionsRef = useRef<Record<string, MessageReaction[]>>(reactionsByMsg);
+  reactionsRef.current = reactionsByMsg;
+
   const onIncomingRef = useRef(onIncomingMessage);
   onIncomingRef.current = onIncomingMessage;
+
+  const loadReactionsForIds = useCallback(async (messageIds: string[]) => {
+    if (messageIds.length === 0 || !isSupabaseConfigured) return;
+    try {
+      const { data, error: reactErr } = await supabase
+        .from('message_reactions')
+        .select('message_id, user_id, emoji')
+        .in('message_id', messageIds);
+
+      if (reactErr || !Array.isArray(data)) return;
+
+      setReactionsByMsg((prev) => {
+        const next = { ...prev };
+        for (const id of messageIds) {
+          next[id] = [];
+        }
+        for (const r of data as MessageReaction[]) {
+          const mid = String(r.message_id);
+          if (!next[mid]) next[mid] = [];
+          next[mid].push({
+            message_id: mid,
+            user_id: String(r.user_id),
+            emoji: String(r.emoji),
+          });
+        }
+        return next;
+      });
+    } catch {
+      // Non-blocking
+    }
+  }, []);
 
   const loadLatest = useCallback(async () => {
     if (!conversationId || !user || !isSupabaseConfigured) {
@@ -39,7 +76,7 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
     try {
       const { data, error: fetchErr } = await supabase
         .from('messages')
-        .select('id, conversation_id, sender_id, body, media_url, created_at')
+        .select(MESSAGE_SELECT)
         .eq('conversation_id', conversationId)
         .order('created_at', { ascending: false })
         .limit(PAGE_SIZE);
@@ -49,18 +86,20 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
       const rows = ((data ?? []) as ChatMessage[]).reverse();
       setMessages(rows);
       setHasMoreOlder((data ?? []).length === PAGE_SIZE);
+      await loadReactionsForIds(rows.map((r) => r.id));
     } catch {
       setError('Could not load messages right now.');
     } finally {
       setLoading(false);
     }
-  }, [conversationId, user]);
+  }, [conversationId, loadReactionsForIds, user]);
 
   useEffect(() => {
+    setReactionsByMsg({});
     loadLatest();
   }, [loadLatest]);
 
-  // Realtime subscription for messages in this conversation
+  // Realtime subscription for messages and reactions
   useEffect(() => {
     if (!conversationId || !user || !isSupabaseConfigured) return;
 
@@ -94,6 +133,22 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
       .on(
         'postgres_changes',
         {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'messages',
+          filter: `conversation_id=eq.${conversationId}`,
+        },
+        (payload) => {
+          const row = payload.new as ChatMessage | undefined;
+          if (!row?.id) return;
+          setMessages((prev) =>
+            prev.map((m) => (m.id === row.id ? { ...m, ...row } : m))
+          );
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
           event: 'DELETE',
           schema: 'public',
           table: 'messages',
@@ -105,12 +160,29 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
           setMessages((prev) => prev.filter((m) => m.id !== deletedId));
         }
       )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'message_reactions',
+        },
+        (payload) => {
+          const newRow = payload.new as Partial<MessageReaction> | undefined;
+          const oldRow = payload.old as Partial<MessageReaction> | undefined;
+          const targetMsgId = String(newRow?.message_id ?? oldRow?.message_id ?? '');
+          if (!targetMsgId) return;
+          if (!messagesRef.current.some((m) => m.id === targetMsgId)) return;
+
+          loadReactionsForIds([targetMsgId]);
+        }
+      )
       .subscribe();
 
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [conversationId, user]);
+  }, [conversationId, loadReactionsForIds, user]);
 
   const loadOlder = useCallback(async (): Promise<boolean> => {
     if (!conversationId || !user || loadingOlder || !hasMoreOlder || !isSupabaseConfigured) {
@@ -124,7 +196,7 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
     try {
       const { data, error: olderErr } = await supabase
         .from('messages')
-        .select('id, conversation_id, sender_id, body, media_url, created_at')
+        .select(MESSAGE_SELECT)
         .eq('conversation_id', conversationId)
         .lt('created_at', oldest.created_at)
         .order('created_at', { ascending: false })
@@ -141,6 +213,7 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
           const uniqueOlder = olderRows.filter((m) => !seen.has(m.id));
           return [...uniqueOlder, ...prev];
         });
+        await loadReactionsForIds(olderRows.map((r) => r.id));
       }
       return olderRows.length > 0;
     } catch {
@@ -149,23 +222,52 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
     } finally {
       setLoadingOlder(false);
     }
-  }, [conversationId, hasMoreOlder, loadingOlder, showToast, user]);
+  }, [conversationId, hasMoreOlder, loadReactionsForIds, loadingOlder, showToast, user]);
 
   const executeSend = useCallback(
-    async (tempId: string, body: string | null, mediaBlob?: Blob) => {
+    async (
+      tempId: string,
+      params: {
+        body: string | null;
+        mediaBlob?: Blob;
+        audioBlob?: Blob;
+        audioSeconds?: number | null;
+        audioMimeType?: string;
+        replyTo?: string | null;
+        storyId?: string | null;
+        postId?: string | null;
+      }
+    ) => {
       if (!user || !conversationId || !isSupabaseConfigured) return;
 
       try {
         let uploadedUrl: string | null = null;
-        if (mediaBlob) {
+        if (params.mediaBlob) {
           const path = `${user.id}/chat/${Date.now()}.jpg`;
           const { error: uploadErr } = await supabase.storage
             .from('posts')
-            .upload(path, mediaBlob, { upsert: false, contentType: 'image/jpeg' });
+            .upload(path, params.mediaBlob, { upsert: false, contentType: 'image/jpeg' });
           if (uploadErr) throw uploadErr;
 
           const { data: urlData } = supabase.storage.from('posts').getPublicUrl(path);
           uploadedUrl = urlData.publicUrl;
+        }
+
+        let uploadedAudioUrl: string | null = null;
+        if (params.audioBlob) {
+          const isMp4 = (params.audioMimeType || '').includes('mp4');
+          const ext = isMp4 ? 'm4a' : 'webm';
+          const path = `${user.id}/voice/${Date.now()}.${ext}`;
+          const { error: audioErr } = await supabase.storage
+            .from('posts')
+            .upload(path, params.audioBlob, {
+              upsert: false,
+              contentType: params.audioMimeType || 'audio/webm',
+            });
+          if (audioErr) throw audioErr;
+
+          const { data: audioUrlData } = supabase.storage.from('posts').getPublicUrl(path);
+          uploadedAudioUrl = audioUrlData.publicUrl;
         }
 
         const { data: inserted, error: insertErr } = await supabase
@@ -173,10 +275,15 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
           .insert({
             conversation_id: conversationId,
             sender_id: user.id,
-            body: body?.trim() || null,
+            body: params.body?.trim() || null,
             media_url: uploadedUrl,
+            audio_url: uploadedAudioUrl,
+            audio_seconds: params.audioSeconds ?? null,
+            reply_to: params.replyTo ?? null,
+            story_id: params.storyId ?? null,
+            post_id: params.postId ?? null,
           })
-          .select('id, conversation_id, sender_id, body, media_url, created_at')
+          .select(MESSAGE_SELECT)
           .single();
 
         if (insertErr) throw insertErr;
@@ -200,10 +307,20 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
   );
 
   const sendMessage = useCallback(
-    async (params: { body?: string; mediaBlob?: Blob; localPreviewUrl?: string }) => {
+    async (params: {
+      body?: string;
+      mediaBlob?: Blob;
+      localPreviewUrl?: string;
+      audioBlob?: Blob;
+      audioSeconds?: number;
+      audioMimeType?: string;
+      replyTo?: string | null;
+      storyId?: string | null;
+      postId?: string | null;
+    }) => {
       if (!user || !conversationId || !isSupabaseConfigured) return;
       const trimmedBody = params.body?.trim() || null;
-      if (!trimmedBody && !params.mediaBlob) return;
+      if (!trimmedBody && !params.mediaBlob && !params.audioBlob && !params.postId) return;
 
       const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const optimisticMsg: ChatMessage = {
@@ -212,14 +329,30 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
         sender_id: user.id,
         body: trimmedBody,
         media_url: null,
+        audio_url: params.audioBlob ? URL.createObjectURL(params.audioBlob) : null,
+        audio_seconds: params.audioSeconds ?? null,
+        reply_to: params.replyTo ?? null,
+        story_id: params.storyId ?? null,
+        post_id: params.postId ?? null,
         localPreviewUrl: params.localPreviewUrl,
         pendingBlob: params.mediaBlob,
+        pendingAudioBlob: params.audioBlob,
+        pendingAudioMime: params.audioMimeType,
         created_at: new Date().toISOString(),
         clientStatus: 'sending',
       };
 
       setMessages((prev) => [...prev, optimisticMsg]);
-      await executeSend(tempId, trimmedBody, params.mediaBlob);
+      await executeSend(tempId, {
+        body: trimmedBody,
+        mediaBlob: params.mediaBlob,
+        audioBlob: params.audioBlob,
+        audioSeconds: params.audioSeconds,
+        audioMimeType: params.audioMimeType,
+        replyTo: params.replyTo,
+        storyId: params.storyId,
+        postId: params.postId,
+      });
     },
     [conversationId, executeSend, user]
   );
@@ -232,9 +365,49 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
       setMessages((prev) =>
         prev.map((m) => (m.id === tempId ? { ...m, clientStatus: 'sending' } : m))
       );
-      await executeSend(tempId, target.body, target.pendingBlob);
+      await executeSend(tempId, {
+        body: target.body,
+        mediaBlob: target.pendingBlob,
+        audioBlob: target.pendingAudioBlob,
+        audioSeconds: target.audio_seconds,
+        audioMimeType: target.pendingAudioMime,
+        replyTo: target.reply_to,
+        storyId: target.story_id,
+        postId: target.post_id,
+      });
     },
     [executeSend]
+  );
+
+  const editMessage = useCallback(
+    async (messageId: string, nextBody: string) => {
+      if (!user || !isSupabaseConfigured) return false;
+      const clean = nextBody.trim();
+      if (!clean) return false;
+
+      const prevList = messagesRef.current;
+      const editedAt = new Date().toISOString();
+      setMessages((prev) =>
+        prev.map((m) => (m.id === messageId ? { ...m, body: clean, edited_at: editedAt } : m))
+      );
+
+      try {
+        const { error: updErr } = await supabase
+          .from('messages')
+          .update({ body: clean, edited_at: editedAt })
+          .eq('id', messageId)
+          .eq('sender_id', user.id);
+
+        if (updErr) throw updErr;
+        notifyInboxRefresh();
+        return true;
+      } catch {
+        setMessages(prevList);
+        showToast('Could not edit message right now.', 'error');
+        return false;
+      }
+    },
+    [showToast, user]
   );
 
   const deleteMessage = useCallback(
@@ -264,8 +437,51 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
     [showToast, user]
   );
 
+  const toggleReaction = useCallback(
+    async (messageId: string, emoji: string) => {
+      if (!user || !isSupabaseConfigured || messageId.startsWith('temp-')) return;
+
+      const prevForMsg = reactionsRef.current[messageId] ?? [];
+      const mine = prevForMsg.find((r) => r.user_id === user.id);
+      const removing = mine?.emoji === emoji;
+
+      const nextForMsg = removing
+        ? prevForMsg.filter((r) => r.user_id !== user.id)
+        : [
+            ...prevForMsg.filter((r) => r.user_id !== user.id),
+            { message_id: messageId, user_id: user.id, emoji },
+          ];
+
+      setReactionsByMsg((prev) => ({ ...prev, [messageId]: nextForMsg }));
+
+      try {
+        if (removing) {
+          const { error: delErr } = await supabase
+            .from('message_reactions')
+            .delete()
+            .eq('message_id', messageId)
+            .eq('user_id', user.id);
+          if (delErr) throw delErr;
+        } else {
+          const { error: upsErr } = await supabase
+            .from('message_reactions')
+            .upsert(
+              { message_id: messageId, user_id: user.id, emoji },
+              { onConflict: 'message_id,user_id' }
+            );
+          if (upsErr) throw upsErr;
+        }
+      } catch {
+        setReactionsByMsg((prev) => ({ ...prev, [messageId]: prevForMsg }));
+        showToast('Could not update reaction.', 'error');
+      }
+    },
+    [showToast, user]
+  );
+
   return {
     messages,
+    reactionsByMsg,
     loading,
     loadingOlder,
     hasMoreOlder,
@@ -274,6 +490,8 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
     loadOlder,
     sendMessage,
     retryMessage,
+    editMessage,
     deleteMessage,
+    toggleReaction,
   };
 }

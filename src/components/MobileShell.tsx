@@ -21,7 +21,7 @@ export function MobileShell({ children, withBottomNavPadding = false }: MobileSh
 
       <div
         className={`relative z-10 flex min-h-dvh sm:min-h-[calc(100dvh-2rem)] w-full max-w-[480px] flex-col bg-[#F6F6FA] dark:bg-[#0B0B12] sm:rounded-[28px] sm:border sm:border-black/8 dark:sm:border-white/10 sm:shadow-2xl overflow-x-hidden ${
-          withBottomNavPadding ? 'pb-24' : ''
+          withBottomNavPadding ? 'pb-[calc(5.25rem+env(safe-area-inset-bottom,0px))]' : ''
         }`}
       >
         {!isSupabaseConfigured && (

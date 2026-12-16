@@ -1,5 +1,13 @@
-const AVATAR_MAX_BYTES = 500 * 1024; // 500 KB
-const POST_MAX_BYTES = 800 * 1024; // 800 KB
+import { getDataSaverEnabled } from './config';
+
+function getPhotoBudget() {
+  const dataSaver = getDataSaverEnabled();
+  return {
+    maxBytes: dataSaver ? 300 * 1024 : 400 * 1024,
+    maxWidth: dataSaver ? 1080 : 1280,
+    avatarMaxBytes: dataSaver ? 260 * 1024 : 380 * 1024,
+  };
+}
 
 export interface CropParams {
   zoom: number;
@@ -21,6 +29,7 @@ export async function cropAndCompressSquareAvatar(
   crop: CropParams = { zoom: 1, offsetX: 0, offsetY: 0 }
 ): Promise<{ blob: Blob; previewUrl: string }> {
   const img = await loadImageElement(imageSrc);
+  const { avatarMaxBytes } = getPhotoBudget();
 
   const minSide = Math.min(img.naturalWidth, img.naturalHeight);
   const cropSide = minSide / Math.max(1, crop.zoom);
@@ -57,7 +66,7 @@ export async function cropAndCompressSquareAvatar(
       const blob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob((result) => resolve(result), 'image/jpeg', quality)
       );
-      if (blob && blob.size <= AVATAR_MAX_BYTES) {
+      if (blob && blob.size <= avatarMaxBytes) {
         const previewUrl = URL.createObjectURL(blob);
         return { blob, previewUrl };
       }
@@ -120,8 +129,9 @@ export async function cropAndCompressPostImage(
     Math.min(img.naturalHeight - cropH, (img.naturalHeight - cropH) / 2 - crop.offsetY * maxOffsetY)
   );
 
-  const widths = [1080, 900, 720];
-  const qualities = [0.88, 0.8, 0.7, 0.58];
+  const { maxBytes, maxWidth } = getPhotoBudget();
+  const widths = maxWidth <= 1080 ? [1080, 860, 680] : [1080, 900, 720];
+  const qualities = [0.76, 0.7, 0.62, 0.52];
 
   for (const width of widths) {
     const height = Math.round(width / targetRatio);
@@ -139,7 +149,7 @@ export async function cropAndCompressPostImage(
       const blob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob((result) => resolve(result), 'image/jpeg', quality)
       );
-      if (blob && blob.size <= POST_MAX_BYTES) {
+      if (blob && blob.size <= maxBytes) {
         return { blob, previewUrl: URL.createObjectURL(blob) };
       }
     }
@@ -164,14 +174,15 @@ export async function compressStoryImage(
   imageSrc: string
 ): Promise<{ blob: Blob; previewUrl: string }> {
   const img = await loadImageElement(imageSrc);
-  const maxWidth = 1080;
-  const maxHeight = 1920;
+  const { maxBytes, maxWidth } = getPhotoBudget();
+  const targetMaxW = Math.min(1080, maxWidth);
+  const maxHeight = getDataSaverEnabled() ? 1620 : 1920;
 
-  const scale = Math.min(1, maxWidth / img.naturalWidth, maxHeight / img.naturalHeight);
+  const scale = Math.min(1, targetMaxW / img.naturalWidth, maxHeight / img.naturalHeight);
   const targetW = Math.max(1, Math.round(img.naturalWidth * scale));
   const targetH = Math.max(1, Math.round(img.naturalHeight * scale));
 
-  const qualities = [0.86, 0.76, 0.65, 0.52];
+  const qualities = [0.76, 0.7, 0.6, 0.5];
   for (const quality of qualities) {
     const canvas = document.createElement('canvas');
     canvas.width = targetW;
@@ -183,7 +194,7 @@ export async function compressStoryImage(
     const blob = await new Promise<Blob | null>((resolve) =>
       canvas.toBlob((result) => resolve(result), 'image/jpeg', quality)
     );
-    if (blob && blob.size <= POST_MAX_BYTES) {
+    if (blob && blob.size <= maxBytes) {
       return { blob, previewUrl: URL.createObjectURL(blob) };
     }
   }
@@ -196,25 +207,23 @@ export async function compressStoryImage(
   fCtx.drawImage(img, 0, 0, fallbackCanvas.width, fallbackCanvas.height);
 
   const fallbackBlob = await new Promise<Blob | null>((resolve) =>
-    fallbackCanvas.toBlob((result) => resolve(result), 'image/jpeg', 0.55)
+    fallbackCanvas.toBlob((result) => resolve(result), 'image/jpeg', 0.5)
   );
   if (!fallbackBlob) throw new Error('Failed to compress story image.');
 
   return { blob: fallbackBlob, previewUrl: URL.createObjectURL(fallbackBlob) };
 }
 
-const CHAT_MAX_BYTES = 600 * 1024; // 600 KB
-
 export async function compressChatImage(
   imageSrc: string
 ): Promise<{ blob: Blob; previewUrl: string }> {
   const img = await loadImageElement(imageSrc);
-  const maxDim = 1280;
-  const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
+  const { maxBytes, maxWidth } = getPhotoBudget();
+  const scale = Math.min(1, maxWidth / Math.max(img.naturalWidth, img.naturalHeight));
   const targetW = Math.max(1, Math.round(img.naturalWidth * scale));
   const targetH = Math.max(1, Math.round(img.naturalHeight * scale));
 
-  const qualities = [0.85, 0.74, 0.62, 0.5];
+  const qualities = [0.75, 0.7, 0.6, 0.5];
   for (const quality of qualities) {
     const canvas = document.createElement('canvas');
     canvas.width = targetW;
@@ -226,7 +235,7 @@ export async function compressChatImage(
     const blob = await new Promise<Blob | null>((resolve) =>
       canvas.toBlob((result) => resolve(result), 'image/jpeg', quality)
     );
-    if (blob && blob.size <= CHAT_MAX_BYTES) {
+    if (blob && blob.size <= maxBytes) {
       return { blob, previewUrl: URL.createObjectURL(blob) };
     }
   }
@@ -264,8 +273,9 @@ export async function compressClassCover(
   const sx = (img.naturalWidth - cropW) / 2;
   const sy = (img.naturalHeight - cropH) / 2;
 
-  const widths = [1200, 960];
-  const qualities = [0.85, 0.74, 0.62];
+  const { maxBytes, maxWidth } = getPhotoBudget();
+  const widths = maxWidth <= 1080 ? [1080, 860] : [1200, 960];
+  const qualities = [0.76, 0.7, 0.6];
   for (const width of widths) {
     const height = Math.round(width / targetRatio);
     const canvas = document.createElement('canvas');
@@ -279,7 +289,7 @@ export async function compressClassCover(
       const blob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob((result) => resolve(result), 'image/jpeg', quality)
       );
-      if (blob && blob.size <= CHAT_MAX_BYTES) {
+      if (blob && blob.size <= maxBytes) {
         return { blob, previewUrl: URL.createObjectURL(blob) };
       }
     }
@@ -293,7 +303,7 @@ export async function compressClassCover(
   fCtx.drawImage(img, sx, sy, cropW, cropH, 0, 0, 800, 450);
 
   const fallbackBlob = await new Promise<Blob | null>((resolve) =>
-    fallbackCanvas.toBlob((result) => resolve(result), 'image/jpeg', 0.55)
+    fallbackCanvas.toBlob((result) => resolve(result), 'image/jpeg', 0.52)
   );
   if (!fallbackBlob) throw new Error('Failed to compress cover image.');
 
@@ -304,12 +314,12 @@ export async function compressProofImage(
   imageSrc: string
 ): Promise<{ blob: Blob; previewUrl: string }> {
   const img = await loadImageElement(imageSrc);
-  const maxDim = 1200;
-  const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
+  const { maxBytes, maxWidth } = getPhotoBudget();
+  const scale = Math.min(1, maxWidth / Math.max(img.naturalWidth, img.naturalHeight));
   const targetW = Math.max(1, Math.round(img.naturalWidth * scale));
   const targetH = Math.max(1, Math.round(img.naturalHeight * scale));
 
-  const qualities = [0.86, 0.76, 0.65, 0.54];
+  const qualities = [0.76, 0.7, 0.6, 0.52];
   for (const quality of qualities) {
     const canvas = document.createElement('canvas');
     canvas.width = targetW;
@@ -321,7 +331,7 @@ export async function compressProofImage(
     const blob = await new Promise<Blob | null>((resolve) =>
       canvas.toBlob((result) => resolve(result), 'image/jpeg', quality)
     );
-    if (blob && blob.size <= POST_MAX_BYTES) {
+    if (blob && blob.size <= maxBytes) {
       return { blob, previewUrl: URL.createObjectURL(blob) };
     }
   }
@@ -334,11 +344,38 @@ export async function compressProofImage(
   fCtx.drawImage(img, 0, 0, fallbackCanvas.width, fallbackCanvas.height);
 
   const fallbackBlob = await new Promise<Blob | null>((resolve) =>
-    fallbackCanvas.toBlob((result) => resolve(result), 'image/jpeg', 0.55)
+    fallbackCanvas.toBlob((result) => resolve(result), 'image/jpeg', 0.52)
   );
   if (!fallbackBlob) throw new Error('Failed to compress proof image.');
 
   return { blob: fallbackBlob, previewUrl: URL.createObjectURL(fallbackBlob) };
+}
+
+export async function compressCanvasToBudget(canvas: HTMLCanvasElement): Promise<Blob> {
+  const { maxBytes } = getPhotoBudget();
+  const qualities = [0.76, 0.7, 0.6, 0.5];
+  for (const q of qualities) {
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((res) => resolve(res), 'image/jpeg', q)
+    );
+    if (blob && blob.size <= maxBytes) return blob;
+  }
+  const scaled = document.createElement('canvas');
+  scaled.width = Math.max(1, Math.round(canvas.width * 0.75));
+  scaled.height = Math.max(1, Math.round(canvas.height * 0.75));
+  const sCtx = scaled.getContext('2d');
+  if (sCtx) {
+    sCtx.drawImage(canvas, 0, 0, scaled.width, scaled.height);
+    const b = await new Promise<Blob | null>((resolve) =>
+      scaled.toBlob((res) => resolve(res), 'image/jpeg', 0.55)
+    );
+    if (b) return b;
+  }
+  const last = await new Promise<Blob | null>((resolve) =>
+    canvas.toBlob((res) => resolve(res), 'image/jpeg', 0.45)
+  );
+  if (!last) throw new Error('Could not compress image.');
+  return last;
 }
 
 export function getInitials(name?: string | null): string {
@@ -351,3 +388,66 @@ export function getInitials(name?: string | null): string {
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
+
+export async function captureVideoThumbnail(
+  file: File
+): Promise<{ blob: Blob; previewUrl: string; duration: number }> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+    video.muted = true;
+    video.playsInline = true;
+    video.src = objectUrl;
+
+    await new Promise<void>((resolve, reject) => {
+      video.onloadeddata = () => resolve();
+      video.onerror = () => reject(new Error('Could not read the selected video.'));
+    });
+
+    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+
+    // Seek to 0.3s or midpoint if shorter to avoid black first frames
+    const seekTime = duration > 0.6 ? 0.3 : Math.max(0, duration / 2);
+    if (seekTime > 0) {
+      await new Promise<void>((resolve) => {
+        video.onseeked = () => resolve();
+        video.currentTime = seekTime;
+        window.setTimeout(resolve, 600);
+      });
+    }
+
+    const width = video.videoWidth || 720;
+    const height = video.videoHeight || 900;
+    const scale = Math.min(1, 720 / Math.max(width, height));
+    const targetW = Math.max(1, Math.round(width * scale));
+    const targetH = Math.max(1, Math.round(height * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Video thumbnail capture is not supported.');
+    }
+    ctx.fillStyle = '#0B0B12';
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(video, 0, 0, targetW, targetH);
+
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((res) => resolve(res), 'image/jpeg', 0.8)
+    );
+    if (!blob) {
+      throw new Error('Could not capture video thumbnail.');
+    }
+
+    return {
+      blob,
+      previewUrl: URL.createObjectURL(blob),
+      duration,
+    };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+

@@ -1,9 +1,21 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
+import { clearAllCaches, getCached, setCached } from '../lib/cache';
+import { clearPendingReferral, getPendingReferral } from '../lib/config';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
-import type { Contact, Profile, RelationOption } from '../lib/types';
+import type { Contact, Profile, RelationOption, ThemePreference } from '../lib/types';
+import { fetchMyFollowRequests } from './useFollow';
+import { useTheme } from './useTheme';
 
 export const FOUNDER_EMAIL = 'mogakatheophilus310@gmail.com';
+
+interface CachedAuthRecords {
+  profile: Profile | null;
+  contact: Contact | null;
+  relation: RelationOption | null;
+}
+
+const AUTH_CACHE_MAX_AGE = 30 * 60 * 1000;
 
 interface AuthContextValue {
   session: Session | null;
@@ -12,6 +24,8 @@ interface AuthContextValue {
   contact: Contact | null;
   relation: RelationOption | null;
   isOwner: boolean;
+  bannedSuspended: boolean;
+  clearBannedSuspended: () => void;
   loading: boolean;
   profileLoading: boolean;
   refreshProfile: () => Promise<void>;
@@ -21,57 +35,128 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
+  const { setThemeMode } = useTheme();
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [contact, setContact] = useState<Contact | null>(null);
   const [relation, setRelation] = useState<RelationOption | null>(null);
+  const [bannedSuspended, setBannedSuspended] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [profileLoading, setProfileLoading] = useState(false);
+  const [profileLoading, setProfileLoading] = useState(true);
 
   const fetchUserRecords = useCallback(async (userId: string) => {
-    if (!isSupabaseConfigured) return;
-    setProfileLoading(true);
+    if (!isSupabaseConfigured) {
+      setProfileLoading(false);
+      return;
+    }
+
+    const cacheKey = `auth_${userId}`;
+    const cached = getCached<CachedAuthRecords>(cacheKey, AUTH_CACHE_MAX_AGE);
+    if (cached?.profile) {
+      setProfile(cached.profile);
+      setContact(cached.contact);
+      setRelation(cached.relation);
+      setProfileLoading(false);
+    } else {
+      setProfileLoading(true);
+    }
+
     try {
       const { data: profileData } = await supabase
         .from('profiles')
-        .select('id, username, display_name, avatar_url, bio, county, date_of_birth, relation_id, xp, created_at')
+        .select(
+          'id, username, display_name, avatar_url, bio, county, date_of_birth, relation_id, xp, is_verified, is_private, is_banned, created_at'
+        )
         .eq('id', userId)
         .maybeSingle();
 
+      if (profileData?.is_banned) {
+        clearAllCaches();
+        await supabase.auth.signOut();
+        setSession(null);
+        setProfile(null);
+        setContact(null);
+        setRelation(null);
+        setBannedSuspended(true);
+        return;
+      }
+
+      let nextProfile: Profile | null = null;
+      let nextRelation: RelationOption | null = null;
+
       if (profileData) {
-        let relationData: RelationOption | null = null;
         if (profileData.relation_id) {
           const { data: rel } = await supabase
             .from('relation_options')
             .select('id, label, emoji, adult_only')
             .eq('id', profileData.relation_id)
             .maybeSingle();
-          relationData = rel ?? null;
+          nextRelation = rel ?? null;
         }
-        setRelation(relationData);
-        setProfile({ ...profileData, relation: relationData });
+        nextProfile = { ...profileData, relation: nextRelation };
+        setRelation(nextRelation);
+        setProfile(nextProfile);
+        setBannedSuspended(false);
       } else {
         setProfile(null);
         setRelation(null);
       }
 
-      const { data: contactData } = await supabase
-        .from('contacts')
-        .select('user_id, phone, whatsapp, whatsapp_visibility')
-        .eq('user_id', userId)
-        .maybeSingle();
+      const [{ data: contactData }, { data: settingsData }] = await Promise.all([
+        supabase
+          .from('contacts')
+          .select('user_id, phone, whatsapp, whatsapp_visibility')
+          .eq('user_id', userId)
+          .maybeSingle(),
+        supabase
+          .from('user_settings')
+          .select('theme')
+          .eq('user_id', userId)
+          .maybeSingle(),
+      ]);
 
-      setContact(contactData ?? null);
+      const nextContact = contactData ?? null;
+      setContact(nextContact);
+
+      setCached<CachedAuthRecords>(cacheKey, {
+        profile: nextProfile,
+        contact: nextContact,
+        relation: nextRelation,
+      });
+
+      const remoteTheme = settingsData?.theme as ThemePreference | undefined;
+      if (remoteTheme === 'dark' || remoteTheme === 'light' || remoteTheme === 'system') {
+        setThemeMode(remoteTheme);
+      }
+
+      // Sync pending follow requests badge
+      void fetchMyFollowRequests().catch(() => {});
+
+      // Claim pending referral if user signed up via email confirmation link
+      const pendingRef = getPendingReferral();
+      if (pendingRef && profileData?.username && profileData.username.toLowerCase() !== pendingRef) {
+        supabase
+          .rpc('claim_referral', { ref_username: pendingRef })
+          .then(
+            () => {
+              clearPendingReferral();
+            },
+            () => {
+              clearPendingReferral();
+            }
+          );
+      }
     } finally {
       setProfileLoading(false);
     }
-  }, []);
+  }, [setThemeMode]);
 
   useEffect(() => {
     let mounted = true;
 
     if (!isSupabaseConfigured) {
       setLoading(false);
+      setProfileLoading(false);
       return;
     }
 
@@ -79,7 +164,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!mounted) return;
       setSession(data.session ?? null);
       if (data.session?.user) {
-        fetchUserRecords(data.session.user.id);
+        void fetchUserRecords(data.session.user.id);
+      } else {
+        setProfileLoading(false);
       }
       setLoading(false);
     });
@@ -90,11 +177,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!mounted) return;
       setSession(nextSession);
       if (nextSession?.user) {
-        fetchUserRecords(nextSession.user.id);
+        void fetchUserRecords(nextSession.user.id);
       } else {
         setProfile(null);
         setContact(null);
         setRelation(null);
+        setProfileLoading(false);
       }
       setLoading(false);
     });
@@ -115,10 +203,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (isSupabaseConfigured) {
       await supabase.auth.signOut();
     }
+    clearAllCaches();
     setSession(null);
     setProfile(null);
     setContact(null);
     setRelation(null);
+    setProfileLoading(false);
+  }, []);
+
+  const clearBannedSuspended = useCallback(() => {
+    setBannedSuspended(false);
   }, []);
 
   const isOwner =
@@ -134,6 +228,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         contact,
         relation,
         isOwner,
+        bannedSuspended,
+        clearBannedSuspended,
         loading,
         profileLoading,
         refreshProfile,

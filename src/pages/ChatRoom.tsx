@@ -7,6 +7,7 @@ import {
   ImagePlus,
   Loader2,
   MoreVertical,
+  Pencil,
   Phone,
   Send,
   ShieldCheck,
@@ -25,23 +26,38 @@ import {
   type ChangeEvent,
   type FormEvent,
   type KeyboardEvent,
+  type TouchEvent,
 } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Avatar } from '../components/Avatar';
+import { AvatarRing } from '../components/AvatarRing';
 import { ChatBubble } from '../components/ChatBubble';
+import { ReactionBar } from '../components/chat/ReactionBar';
+import { ReplyPreview } from '../components/chat/ReplyPreview';
+import { TypingIndicator } from '../components/chat/TypingIndicator';
+import { VoiceRecorder } from '../components/chat/VoiceRecorder';
 import { DateDareSheet } from '../components/DateDareSheet';
 import { GradientButton } from '../components/GradientButton';
 import { GroupInfoSheet } from '../components/GroupInfoSheet';
 import { MobileShell } from '../components/MobileShell';
+import { VerifiedBadge } from '../components/VerifiedBadge';
 import { useAuth } from '../hooks/useAuth';
 import { notifyInboxRefresh } from '../hooks/useConversations';
 import { useMessages } from '../hooks/useMessages';
+import { usePresence } from '../hooks/usePresence';
+import { seedProfileStyles, useProfileStyle } from '../hooks/useProfileStyles';
 import { useToast } from '../hooks/useToast';
+import { useTyping } from '../hooks/useTyping';
 import { DATING_REPORT_REASONS, getIntentLabel } from '../lib/datingConstants';
 import { compressChatImage } from '../lib/imageUtils';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { formatDateSeparator, getDayKey } from '../lib/timeUtils';
-import type { ChatMemberProfile, ChatMessage, DatingCandidate, DatingMatch } from '../lib/types';
+import type {
+  ChatMemberProfile,
+  ChatMessage,
+  ConversationReadState,
+  DatingCandidate,
+  DatingMatch,
+} from '../lib/types';
 
 const QUICK_EMOJIS = [
   '🔥',
@@ -72,14 +88,32 @@ export function ChatRoom() {
   const [title, setTitle] = useState('Chat');
   const [members, setMembers] = useState<ChatMemberProfile[]>([]);
   const [otherUser, setOtherUser] = useState<ChatMemberProfile | null>(null);
+  const [isClassChat, setIsClassChat] = useState(false);
+  const [classId, setClassId] = useState<string | null>(null);
   const [metaLoading, setMetaLoading] = useState(true);
 
   const [draft, setDraft] = useState('');
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [groupInfoOpen, setGroupInfoOpen] = useState(false);
-  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
+  const [editingMsg, setEditingMsg] = useState<ChatMessage | null>(null);
+  const [actionTargetMsg, setActionTargetMsg] = useState<ChatMessage | null>(null);
   const [confirmDeleteMsg, setConfirmDeleteMsg] = useState<ChatMessage | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const [voiceRecordingLockedOrActive, setVoiceRecordingLockedOrActive] = useState(false);
   const [showScrollLatest, setShowScrollLatest] = useState(false);
+
+  // Read state & New messages divider
+  const [otherReadAtMap, setOtherReadAtMap] = useState<Record<string, string>>({});
+  const [initialLastReadAt, setInitialLastReadAt] = useState<string | null>(null);
+  const [readBaselineCaptured, setReadBaselineCaptured] = useState(false);
+
+  // Lightbox with pinch-to-zoom & swipe down to close
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [lightboxScale, setLightboxScale] = useState(1);
+  const [lightboxDragY, setLightboxDragY] = useState(0);
+  const pinchDistRef = useRef<number | null>(null);
+  const lightboxSwipeStartYRef = useRef<number | null>(null);
 
   // Dating match extras
   const [datingMatch, setDatingMatch] = useState<DatingMatch | null>(null);
@@ -96,10 +130,34 @@ export function ChatRoom() {
   const [reportBusy, setReportBusy] = useState(false);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const msgRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const isNearBottomRef = useRef(true);
   const initialScrolledRef = useRef(false);
+
+  const { typingUsers, notifyTyping } = useTyping(conversationId);
+  const { getStatus } = usePresence(otherUser ? [otherUser.user_id] : []);
+  const otherPresence = otherUser ? getStatus(otherUser.user_id) : null;
+
+  const fetchReadState = useCallback(async () => {
+    if (!conversationId || !user || !isSupabaseConfigured) return;
+    try {
+      const { data, error: rsErr } = await supabase.rpc('conversation_read_state', {
+        cid: conversationId,
+      });
+      if (rsErr || !Array.isArray(data)) return;
+      const next: Record<string, string> = {};
+      for (const row of data as ConversationReadState[]) {
+        if (row.user_id && row.last_read_at) {
+          next[String(row.user_id)] = String(row.last_read_at);
+        }
+      }
+      setOtherReadAtMap(next);
+    } catch {
+      // Non-blocking
+    }
+  }, [conversationId, user]);
 
   const markRead = useCallback(async () => {
     if (!conversationId || !user || !isSupabaseConfigured) return;
@@ -113,6 +171,7 @@ export function ChatRoom() {
 
   const {
     messages,
+    reactionsByMsg,
     loading,
     loadingOlder,
     hasMoreOlder,
@@ -121,25 +180,27 @@ export function ChatRoom() {
     loadOlder,
     sendMessage,
     retryMessage,
+    editMessage,
     deleteMessage,
+    toggleReaction,
   } = useMessages({
     conversationId,
-    onIncomingMessage: markRead,
+    onIncomingMessage: () => {
+      markRead();
+      fetchReadState();
+    },
   });
 
-  // Load conversation metadata & members
-  useEffect(() => {
+  const loadMeta = useCallback(async () => {
     if (!conversationId || !user || !isSupabaseConfigured) {
       setMetaLoading(false);
       return;
     }
 
-    let cancelled = false;
     setMetaLoading(true);
-
-    (async () => {
-      try {
-        const [{ data: convRow }, { data: memberRows }, matchesRes] = await Promise.all([
+    try {
+      const [{ data: convRow }, { data: memberRows }, matchesRes, { data: classRow }] =
+        await Promise.all([
           supabase
             .from('conversations')
             .select('id, is_group, title')
@@ -150,87 +211,165 @@ export function ChatRoom() {
             .select('user_id')
             .eq('conversation_id', conversationId),
           supabase.rpc('my_matches'),
+          supabase
+            .from('classes')
+            .select('id')
+            .eq('conversation_id', conversationId)
+            .maybeSingle(),
         ]);
 
-        if (cancelled) return;
+      setIsClassChat(Boolean(classRow?.id));
+      setClassId(classRow?.id ? String(classRow.id) : null);
 
-        const matchRows = (!matchesRes.error && Array.isArray(matchesRes.data)
-          ? matchesRes.data
-          : []) as Array<Record<string, unknown>>;
-        const foundMatch = matchRows.find((r) => String(r.convo ?? '') === conversationId);
+      const matchRows = (!matchesRes.error && Array.isArray(matchesRes.data)
+        ? matchesRes.data
+        : []) as Array<Record<string, unknown>>;
+      const foundMatch = matchRows.find((r) => String(r.convo ?? '') === conversationId);
 
-        if (foundMatch) {
-          setDatingMatch({
-            match_id: String(foundMatch.match_id ?? ''),
-            convo: String(foundMatch.convo ?? ''),
-            matched_at: String(foundMatch.matched_at ?? ''),
-            other_id: String(foundMatch.other_id ?? ''),
-            username: String(foundMatch.username ?? 'match'),
-            display_name: String(foundMatch.display_name ?? foundMatch.username ?? 'Match'),
-            avatar_url: foundMatch.avatar_url ? String(foundMatch.avatar_url) : null,
-            headline: foundMatch.headline ? String(foundMatch.headline) : null,
-            photo: foundMatch.photo ? String(foundMatch.photo) : null,
-            age_years:
-              foundMatch.age_years !== null && foundMatch.age_years !== undefined
-                ? Number(foundMatch.age_years)
-                : null,
+      if (foundMatch) {
+        setDatingMatch({
+          match_id: String(foundMatch.match_id ?? ''),
+          convo: String(foundMatch.convo ?? ''),
+          matched_at: String(foundMatch.matched_at ?? ''),
+          other_id: String(foundMatch.other_id ?? ''),
+          username: String(foundMatch.username ?? 'match'),
+          display_name: String(foundMatch.display_name ?? foundMatch.username ?? 'Match'),
+          avatar_url: foundMatch.avatar_url ? String(foundMatch.avatar_url) : null,
+          headline: foundMatch.headline ? String(foundMatch.headline) : null,
+          photo: foundMatch.photo ? String(foundMatch.photo) : null,
+          age_years:
+            foundMatch.age_years !== null && foundMatch.age_years !== undefined
+              ? Number(foundMatch.age_years)
+              : null,
+        });
+      } else {
+        setDatingMatch(null);
+      }
+
+      const memberIds = (memberRows ?? []).map((m) => String(m.user_id));
+      let loadedMembers: ChatMemberProfile[] = [];
+
+      if (memberIds.length > 0) {
+        const { data: profilesData } = await supabase
+          .from('profiles')
+          .select('id, username, display_name, avatar_url, is_verified, ring_style, custom_title')
+          .in('id', memberIds);
+
+        const styleEntries: Array<{
+          id: string;
+          ring_style?: string | null;
+          custom_title?: string | null;
+        }> = [];
+
+        loadedMembers = ((profilesData ?? []) as Array<Record<string, unknown>>).map((p) => {
+          const pid = String(p.id);
+          styleEntries.push({
+            id: pid,
+            ring_style: p.ring_style ? String(p.ring_style) : null,
+            custom_title: p.custom_title ? String(p.custom_title) : null,
           });
-        } else {
-          setDatingMatch(null);
-        }
-
-        const memberIds = (memberRows ?? []).map((m) => String(m.user_id));
-        let loadedMembers: ChatMemberProfile[] = [];
-
-        if (memberIds.length > 0) {
-          const { data: profilesData } = await supabase
-            .from('profiles')
-            .select('id, username, display_name, avatar_url')
-            .in('id', memberIds);
-
-          loadedMembers = (profilesData ?? []).map((p) => ({
-            user_id: String(p.id),
+          return {
+            user_id: pid,
             username: String(p.username),
             display_name: String(p.display_name),
             avatar_url: p.avatar_url ? String(p.avatar_url) : null,
-          }));
-        }
+            is_verified: Boolean(p.is_verified),
+          };
+        });
+        seedProfileStyles(styleEntries);
+      }
 
-        if (cancelled) return;
+      const groupFlag = Boolean(convRow?.is_group);
+      setIsGroup(groupFlag);
+      setMembers(loadedMembers);
 
-        const groupFlag = Boolean(convRow?.is_group);
-        setIsGroup(groupFlag);
-        setMembers(loadedMembers);
+      if (groupFlag) {
+        setTitle(convRow?.title ? String(convRow.title) : 'Group Chat');
+        setOtherUser(null);
+      } else {
+        const other = loadedMembers.find((m) => m.user_id !== user.id) ?? null;
+        setOtherUser(other);
+        setTitle(
+          other
+            ? other.display_name || other.username
+            : foundMatch
+            ? String(foundMatch.display_name ?? foundMatch.username ?? 'Match')
+            : 'Chat'
+        );
+      }
+    } finally {
+      setMetaLoading(false);
+    }
+  }, [conversationId, user]);
 
-        if (groupFlag) {
-          setTitle(convRow?.title ? String(convRow.title) : 'Group Chat');
-          setOtherUser(null);
-        } else {
-          const other = loadedMembers.find((m) => m.user_id !== user.id) ?? null;
-          setOtherUser(other);
-          setTitle(
-            other
-              ? other.display_name || other.username
-              : foundMatch
-                ? String(foundMatch.display_name ?? foundMatch.username ?? 'Match')
-                : 'Chat'
-          );
+  useEffect(() => {
+    loadMeta();
+  }, [loadMeta]);
+
+  // Capture initial last_read_at for "New messages" divider, then mark read & load read state
+  useEffect(() => {
+    if (!conversationId || !user || !isSupabaseConfigured) return;
+    let cancelled = false;
+    initialScrolledRef.current = false;
+    setReadBaselineCaptured(false);
+
+    (async () => {
+      try {
+        const { data: myMember } = await supabase
+          .from('conversation_members')
+          .select('last_read_at')
+          .eq('conversation_id', conversationId)
+          .eq('user_id', user.id)
+          .maybeSingle();
+
+        if (!cancelled) {
+          setInitialLastReadAt(myMember?.last_read_at ? String(myMember.last_read_at) : null);
+          setReadBaselineCaptured(true);
         }
       } finally {
-        if (!cancelled) setMetaLoading(false);
+        if (!cancelled) {
+          await markRead();
+          await fetchReadState();
+        }
       }
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [conversationId, user]);
+  }, [conversationId, fetchReadState, markRead, user]);
 
-  // Mark read on open
+  // Refresh read state on focus & realtime conversation_members updates
   useEffect(() => {
-    initialScrolledRef.current = false;
-    markRead();
-  }, [markRead]);
+    if (!conversationId || !user || !isSupabaseConfigured) return;
+
+    const onFocus = () => {
+      fetchReadState();
+      markRead();
+    };
+    window.addEventListener('focus', onFocus);
+
+    const channel = supabase
+      .channel(`read-state-${conversationId}-${Date.now()}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'conversation_members',
+          filter: `conversation_id=eq.${conversationId}`,
+        },
+        () => {
+          fetchReadState();
+        }
+      )
+      .subscribe();
+
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      supabase.removeChannel(channel);
+    };
+  }, [conversationId, fetchReadState, markRead, user]);
 
   const memberMap = useMemo(() => {
     const map = new Map<string, ChatMemberProfile>();
@@ -239,6 +378,38 @@ export function ChatRoom() {
     }
     return map;
   }, [members]);
+
+  const messageById = useMemo(() => {
+    const map = new Map<string, ChatMessage>();
+    for (const m of messages) {
+      map.set(m.id, m);
+    }
+    return map;
+  }, [messages]);
+
+  // First unread message id when opening the chat
+  const firstUnreadMessageId = useMemo(() => {
+    if (!readBaselineCaptured || !user || !initialLastReadAt) return null;
+    const readTs = new Date(initialLastReadAt).getTime();
+    if (Number.isNaN(readTs)) return null;
+    const found = messages.find(
+      (m) => m.sender_id !== user.id && new Date(m.created_at).getTime() > readTs
+    );
+    return found?.id ?? null;
+  }, [initialLastReadAt, messages, readBaselineCaptured, user]);
+
+  // Latest my message id for Seen / Delivered indicator in 1-to-1 chats
+  const latestMyMessageId = useMemo(() => {
+    if (!user) return null;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].sender_id === user.id && !messages[i].clientStatus) {
+        return messages[i].id;
+      }
+    }
+    return null;
+  }, [messages, user]);
+
+  const otherLastReadAt = otherUser ? otherReadAtMap[otherUser.user_id] ?? null : null;
 
   const scrollToBottom = useCallback((smooth = true) => {
     const el = scrollContainerRef.current;
@@ -251,7 +422,6 @@ export function ChatRoom() {
     isNearBottomRef.current = true;
   }, []);
 
-  // Auto-scroll on initial load & new messages when near bottom
   useEffect(() => {
     if (loading || messages.length === 0) return;
 
@@ -275,7 +445,6 @@ export function ChatRoom() {
     isNearBottomRef.current = nearBottom;
     setShowScrollLatest(distanceFromBottom > 200);
 
-    // Load older messages when scrolled near top
     if (el.scrollTop < 60 && hasMoreOlder && !loadingOlder) {
       const prevScrollHeight = el.scrollHeight;
       const loaded = await loadOlder();
@@ -290,9 +459,24 @@ export function ChatRoom() {
     }
   };
 
-  // Auto-grow textarea up to 4 lines (~96px)
+  const handleJumpToMessage = (messageId: string) => {
+    const target = msgRefs.current[messageId];
+    if (!target) {
+      showToast('Original message is further up in history.', 'info');
+      return;
+    }
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setHighlightedMsgId(messageId);
+    window.setTimeout(() => {
+      setHighlightedMsgId((curr) => (curr === messageId ? null : curr));
+    }, 1500);
+  };
+
   const handleDraftChange = (value: string) => {
     setDraft(value);
+    if (!editingMsg) {
+      notifyTyping(Boolean(value.trim()));
+    }
     const ta = textareaRef.current;
     if (ta) {
       ta.style.height = 'auto';
@@ -304,13 +488,26 @@ export function ChatRoom() {
     e?.preventDefault();
     const trimmed = draft.trim();
     if (!trimmed) return;
+
+    if (editingMsg) {
+      const targetId = editingMsg.id;
+      setEditingMsg(null);
+      setDraft('');
+      if (textareaRef.current) textareaRef.current.style.height = 'auto';
+      await editMessage(targetId, trimmed);
+      return;
+    }
+
+    const replyId = replyingTo?.id ?? null;
     setDraft('');
+    setReplyingTo(null);
     setEmojiOpen(false);
+    notifyTyping(false);
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto';
     }
     isNearBottomRef.current = true;
-    await sendMessage({ body: trimmed });
+    await sendMessage({ body: trimmed, replyTo: replyId });
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -337,11 +534,60 @@ export function ChatRoom() {
         reader.readAsDataURL(file);
       });
       const { blob, previewUrl } = await compressChatImage(dataUrl);
+      const replyId = replyingTo?.id ?? null;
+      setReplyingTo(null);
       isNearBottomRef.current = true;
-      await sendMessage({ mediaBlob: blob, localPreviewUrl: previewUrl });
+      await sendMessage({ mediaBlob: blob, localPreviewUrl: previewUrl, replyTo: replyId });
     } catch {
       showToast('Could not send that photo. Try another one.', 'error');
     }
+  };
+
+  const handleSendVoice = async (blob: Blob, seconds: number, mimeType: string) => {
+    const replyId = replyingTo?.id ?? null;
+    setReplyingTo(null);
+    isNearBottomRef.current = true;
+    await sendMessage({
+      audioBlob: blob,
+      audioSeconds: seconds,
+      audioMimeType: mimeType,
+      replyTo: replyId,
+    });
+  };
+
+  // Lightbox pinch & swipe-down handlers
+  const handleLightboxTouchStart = (e: TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchDistRef.current = Math.hypot(dx, dy);
+    } else if (e.touches.length === 1 && lightboxScale <= 1.05) {
+      lightboxSwipeStartYRef.current = e.touches[0].clientY;
+    }
+  };
+
+  const handleLightboxTouchMove = (e: TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2 && pinchDistRef.current) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      const ratio = dist / pinchDistRef.current;
+      pinchDistRef.current = dist;
+      setLightboxScale((s) => Math.max(1, Math.min(3.5, s * ratio)));
+    } else if (e.touches.length === 1 && lightboxSwipeStartYRef.current !== null && lightboxScale <= 1.05) {
+      const dy = e.touches[0].clientY - lightboxSwipeStartYRef.current;
+      if (dy > 0) setLightboxDragY(Math.min(200, dy));
+    }
+  };
+
+  const handleLightboxTouchEnd = () => {
+    pinchDistRef.current = null;
+    if (lightboxDragY > 90) {
+      setLightboxUrl(null);
+      setLightboxScale(1);
+    }
+    setLightboxDragY(0);
+    lightboxSwipeStartYRef.current = null;
   };
 
   const handleViewMatchProfile = async () => {
@@ -365,8 +611,8 @@ export function ChatRoom() {
       const photos = Array.isArray(dp?.photos)
         ? dp.photos.map(String).filter(Boolean)
         : datingMatch.photo
-          ? [datingMatch.photo]
-          : [];
+        ? [datingMatch.photo]
+        : [];
 
       setMatchProfileModal({
         user_id: datingMatch.other_id,
@@ -455,6 +701,10 @@ export function ChatRoom() {
     }
   };
 
+  const actionMsgMyReaction = actionTargetMsg && user
+    ? (reactionsByMsg[actionTargetMsg.id] ?? []).find((r) => r.user_id === user.id)?.emoji ?? null
+    : null;
+
   return (
     <MobileShell>
       <div className="flex h-dvh sm:h-[calc(100dvh-2rem)] flex-col overflow-hidden">
@@ -484,30 +734,47 @@ export function ChatRoom() {
                   <Users size={17} />
                 </div>
               ) : (
-                <Avatar
+                <ChatHeaderAvatar
+                  userId={otherUser?.user_id || datingMatch?.other_id}
                   src={datingMatch?.photo || otherUser?.avatar_url}
                   name={title}
-                  size="sm"
+                  isActive={Boolean(otherPresence?.isActiveNow)}
                 />
               )}
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1">
                   <p className="truncate font-display text-sm font-bold leading-tight">
                     {metaLoading ? 'Loading...' : title}
                   </p>
+                  {!isGroup && otherUser?.is_verified && <VerifiedBadge size={13} />}
                   {datingMatch && (
                     <span className="shrink-0 text-xs" aria-label="Dating match">
                       💘
                     </span>
                   )}
                 </div>
-                {isGroup ? (
+                {typingUsers.length > 0 ? (
+                  <TypingIndicator
+                    names={typingUsers.map((t) => t.name)}
+                    isGroup={isGroup}
+                  />
+                ) : isGroup ? (
                   <p className="text-[11px] text-[#76768C] dark:text-[#9898B0] tabular-nums">
                     {members.length} members · Tap for info
                   </p>
                 ) : datingMatch ? (
                   <p className="text-[11px] text-[#EC4899] font-semibold">
-                    Dating match · Tap to view profile
+                    {otherPresence ? `${otherPresence.label} · ` : ''}Dating match
+                  </p>
+                ) : otherPresence ? (
+                  <p
+                    className={`text-[11px] font-medium ${
+                      otherPresence.isActiveNow
+                        ? 'text-emerald-500'
+                        : 'text-[#76768C] dark:text-[#9898B0]'
+                    }`}
+                  >
+                    {otherPresence.label}
                   </p>
                 ) : otherUser ? (
                   <p className="text-[11px] text-[#76768C] dark:text-[#9898B0]">
@@ -640,7 +907,7 @@ export function ChatRoom() {
             <div className="my-16 text-center space-y-1.5">
               <p className="font-display text-base font-bold">Start the convo 👋</p>
               <p className="text-xs text-[#76768C] dark:text-[#9898B0]">
-                Send a message or drop a photo below.
+                Send a message, voice note, or drop a photo below.
               </p>
             </div>
           ) : (
@@ -651,9 +918,12 @@ export function ChatRoom() {
               const showDateSep =
                 !prevMsg || getDayKey(prevMsg.created_at) !== getDayKey(msg.created_at);
 
+              const showNewMessagesDivider = firstUnreadMessageId === msg.id;
+
               const sameSenderAsPrev =
                 Boolean(prevMsg) &&
                 !showDateSep &&
+                !showNewMessagesDivider &&
                 prevMsg.sender_id === msg.sender_id &&
                 new Date(msg.created_at).getTime() - new Date(prevMsg.created_at).getTime() <
                   3 * 60 * 1000;
@@ -666,9 +936,31 @@ export function ChatRoom() {
                   3 * 60 * 1000;
 
               const isMine = msg.sender_id === user?.id;
+              const replyTarget = msg.reply_to ? messageById.get(msg.reply_to) : undefined;
+              const replyTargetSender = replyTarget
+                ? memberMap.get(replyTarget.sender_id)
+                : undefined;
+
+              let readStatus: 'seen' | 'delivered' | null = null;
+              if (!isGroup && isMine && msg.id === latestMyMessageId) {
+                if (
+                  otherLastReadAt &&
+                  new Date(otherLastReadAt).getTime() >= new Date(msg.created_at).getTime()
+                ) {
+                  readStatus = 'seen';
+                } else {
+                  readStatus = 'delivered';
+                }
+              }
 
               return (
-                <div key={msg.id} className="space-y-1">
+                <div
+                  key={msg.id}
+                  ref={(el) => {
+                    msgRefs.current[msg.id] = el;
+                  }}
+                  className="space-y-1"
+                >
                   {showDateSep && (
                     <div className="py-2 text-center">
                       <span className="text-[11px] font-semibold text-[#76768C] dark:text-[#9898B0]">
@@ -677,16 +969,41 @@ export function ChatRoom() {
                     </div>
                   )}
 
+                  {showNewMessagesDivider && (
+                    <div className="flex items-center gap-3 py-2">
+                      <span className="h-px flex-1 bg-[#EC4899]/40" />
+                      <span className="text-[11px] font-bold text-[#EC4899]">New messages</span>
+                      <span className="h-px flex-1 bg-[#EC4899]/40" />
+                    </div>
+                  )}
+
                   <ChatBubble
                     message={msg}
                     isMine={isMine}
                     isGroup={isGroup}
+                    currentUserId={user?.id}
                     showSenderHeader={!sameSenderAsPrev}
-                    showTime={!sameSenderAsNext}
+                    showTime={!sameSenderAsNext || Boolean(readStatus)}
                     sender={memberMap.get(msg.sender_id)}
-                    onImageClick={setLightboxUrl}
+                    replyTarget={replyTarget}
+                    replyTargetSender={replyTargetSender}
+                    reactions={reactionsByMsg[msg.id] ?? []}
+                    readStatus={readStatus}
+                    highlighted={highlightedMsgId === msg.id}
+                    onImageClick={(url) => {
+                      setLightboxScale(1);
+                      setLightboxDragY(0);
+                      setLightboxUrl(url);
+                    }}
                     onRetry={retryMessage}
-                    onRequestDelete={setConfirmDeleteMsg}
+                    onReply={(m) => {
+                      setEditingMsg(null);
+                      setReplyingTo(m);
+                      textareaRef.current?.focus();
+                    }}
+                    onOpenActions={setActionTargetMsg}
+                    onToggleReaction={toggleReaction}
+                    onJumpToMessage={handleJumpToMessage}
                   />
                 </div>
               );
@@ -726,6 +1043,44 @@ export function ChatRoom() {
           </div>
         )}
 
+        {/* Reply Banner */}
+        {replyingTo && !editingMsg && (
+          <ReplyPreview
+            variant="composer"
+            message={replyingTo}
+            sender={memberMap.get(replyingTo.sender_id)}
+            isOwnMessage={replyingTo.sender_id === user?.id}
+            onCancel={() => setReplyingTo(null)}
+          />
+        )}
+
+        {/* Editing Banner */}
+        {editingMsg && (
+          <div className="flex items-center justify-between gap-2.5 border-t border-black/8 dark:border-white/10 bg-[#F6F6FA] dark:bg-[#101018] px-3.5 py-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <Pencil size={15} className="shrink-0 text-sky-500" />
+              <div className="min-w-0">
+                <p className="text-[11px] font-bold text-sky-500">Editing message</p>
+                <p className="truncate text-xs text-[#525266] dark:text-[#B4B4C7]">
+                  {editingMsg.body}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setEditingMsg(null);
+                setDraft('');
+                if (textareaRef.current) textareaRef.current.style.height = 'auto';
+              }}
+              aria-label="Cancel edit"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-[#76768C] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        )}
+
         {/* Input Bar */}
         <form
           onSubmit={handleSendText}
@@ -740,46 +1095,59 @@ export function ChatRoom() {
           />
 
           <div className="flex items-end gap-1.5">
-            <button
-              type="button"
-              onClick={() => setEmojiOpen((prev) => !prev)}
-              aria-label="Toggle emoji picker"
-              className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors cursor-pointer ${
-                emojiOpen
-                  ? 'bg-[#EC4899]/15 text-[#EC4899]'
-                  : 'text-[#76768C] dark:text-[#9898B0] hover:bg-black/5 dark:hover:bg-white/10'
-              }`}
-            >
-              <Smile size={21} />
-            </button>
+            {!voiceRecordingLockedOrActive && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setEmojiOpen((prev) => !prev)}
+                  aria-label="Toggle emoji picker"
+                  className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full transition-colors cursor-pointer ${
+                    emojiOpen
+                      ? 'bg-[#EC4899]/15 text-[#EC4899]'
+                      : 'text-[#76768C] dark:text-[#9898B0] hover:bg-black/5 dark:hover:bg-white/10'
+                  }`}
+                >
+                  <Smile size={21} />
+                </button>
 
-            <button
-              type="button"
-              onClick={() => imageInputRef.current?.click()}
-              aria-label="Attach image"
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#76768C] dark:text-[#9898B0] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
-            >
-              <ImagePlus size={21} />
-            </button>
+                {!editingMsg && (
+                  <button
+                    type="button"
+                    onClick={() => imageInputRef.current?.click()}
+                    aria-label="Attach image"
+                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-[#76768C] dark:text-[#9898B0] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                  >
+                    <ImagePlus size={21} />
+                  </button>
+                )}
 
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              placeholder="Message..."
-              value={draft}
-              onChange={(e) => handleDraftChange(e.target.value)}
-              onKeyDown={handleKeyDown}
-              className="max-h-24 min-h-[42px] flex-1 resize-none rounded-2xl border border-black/10 dark:border-white/10 bg-[#F6F6FA] dark:bg-[#0B0B12] px-3.5 py-2.5 text-sm text-[#111118] dark:text-[#F5F5FA] placeholder:text-[#76768C] focus:border-[#EC4899] focus:outline-none"
-            />
+                <textarea
+                  ref={textareaRef}
+                  rows={1}
+                  placeholder={editingMsg ? 'Edit message...' : 'Message...'}
+                  value={draft}
+                  onChange={(e) => handleDraftChange(e.target.value)}
+                  onKeyDown={handleKeyDown}
+                  className="max-h-24 min-h-[42px] flex-1 resize-none rounded-2xl border border-black/10 dark:border-white/10 bg-[#F6F6FA] dark:bg-[#0B0B12] px-3.5 py-2.5 text-sm text-[#111118] dark:text-[#F5F5FA] placeholder:text-[#76768C] focus:border-[#EC4899] focus:outline-none"
+                />
+              </>
+            )}
 
-            <button
-              type="submit"
-              disabled={!draft.trim()}
-              aria-label="Send message"
-              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-brand-gradient text-white shadow-brand-glow transition-opacity disabled:opacity-40 cursor-pointer"
-            >
-              <Send size={17} />
-            </button>
+            {draft.trim() || editingMsg ? (
+              <button
+                type="submit"
+                disabled={!draft.trim()}
+                aria-label={editingMsg ? 'Save message edit' : 'Send message'}
+                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-brand-gradient text-white shadow-brand-glow transition-opacity disabled:opacity-40 cursor-pointer"
+              >
+                <Send size={17} />
+              </button>
+            ) : (
+              <VoiceRecorder
+                onSendVoice={handleSendVoice}
+                onRecordingStateChange={setVoiceRecordingLockedOrActive}
+              />
+            )}
           </div>
         </form>
       </div>
@@ -789,27 +1157,75 @@ export function ChatRoom() {
         {groupInfoOpen && (
           <GroupInfoSheet
             open={groupInfoOpen}
+            conversationId={conversationId}
             title={title}
             members={members}
+            isClassChat={isClassChat}
+            classId={classId}
             onClose={() => setGroupInfoOpen(false)}
+            onTitleUpdated={(nextTitle) => setTitle(nextTitle)}
+            onMembersAdded={loadMeta}
           />
         )}
       </AnimatePresence>
 
-      {/* Fullscreen Image Lightbox */}
+      {/* Long-Press Message Reaction & Actions Bar */}
+      <AnimatePresence>
+        {actionTargetMsg && (
+          <ReactionBar
+            message={actionTargetMsg}
+            isMine={actionTargetMsg.sender_id === user?.id}
+            myReaction={actionMsgMyReaction}
+            onReact={(emoji) => toggleReaction(actionTargetMsg.id, emoji)}
+            onReply={() => {
+              setEditingMsg(null);
+              setReplyingTo(actionTargetMsg);
+              textareaRef.current?.focus();
+            }}
+            onCopy={async () => {
+              if (!actionTargetMsg.body) return;
+              try {
+                await navigator.clipboard.writeText(actionTargetMsg.body);
+                showToast('Copied to clipboard', 'info');
+              } catch {
+                showToast('Could not copy text.', 'error');
+              }
+            }}
+            onEdit={() => {
+              setReplyingTo(null);
+              setEditingMsg(actionTargetMsg);
+              setDraft(actionTargetMsg.body || '');
+              window.setTimeout(() => textareaRef.current?.focus(), 40);
+            }}
+            onDelete={() => setConfirmDeleteMsg(actionTargetMsg)}
+            onClose={() => setActionTargetMsg(null)}
+          />
+        )}
+      </AnimatePresence>
+
+      {/* Fullscreen Image Lightbox with Pinch-to-Zoom & Swipe-Down-to-Close */}
       {lightboxUrl && (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="Image preview"
-          onClick={() => setLightboxUrl(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/92 p-4"
+          onTouchStart={handleLightboxTouchStart}
+          onTouchMove={handleLightboxTouchMove}
+          onTouchEnd={handleLightboxTouchEnd}
+          onClick={() => {
+            if (lightboxScale <= 1.05) {
+              setLightboxUrl(null);
+            } else {
+              setLightboxScale(1);
+            }
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/94 p-4 touch-none select-none"
         >
           <button
             type="button"
             onClick={() => setLightboxUrl(null)}
             aria-label="Close image"
-            className="absolute right-4 top-4 flex h-11 w-11 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20"
+            className="absolute right-4 top-4 z-10 flex h-11 w-11 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25 cursor-pointer"
           >
             <X size={22} />
           </button>
@@ -817,13 +1233,23 @@ export function ChatRoom() {
             src={lightboxUrl}
             alt="Full screen attachment"
             referrerPolicy="no-referrer"
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              setLightboxScale((s) => (s > 1.1 ? 1 : 2.2));
+            }}
             onClick={(e) => e.stopPropagation()}
-            className="max-h-[88dvh] max-w-full rounded-2xl object-contain"
+            style={{
+              transform: `translateY(${lightboxDragY}px) scale(${lightboxScale})`,
+            }}
+            className="max-h-[88dvh] max-w-full rounded-2xl object-contain transition-transform duration-100"
           />
+          <p className="pointer-events-none fixed bottom-6 text-center text-[11px] text-white/55">
+            Pinch or double-tap to zoom · Swipe down to close
+          </p>
         </div>
       )}
 
-      {/* Long-Press Delete Confirmation */}
+      {/* Delete Confirmation */}
       {confirmDeleteMsg && (
         <div
           role="dialog"
@@ -1088,5 +1514,28 @@ export function ChatRoom() {
         </div>
       )}
     </MobileShell>
+  );
+}
+
+function ChatHeaderAvatar({
+  userId,
+  src,
+  name,
+  isActive,
+}: {
+  userId?: string | null;
+  src?: string | null;
+  name: string;
+  isActive: boolean;
+}) {
+  const style = useProfileStyle(userId);
+  return (
+    <AvatarRing
+      src={src}
+      name={name}
+      size="sm"
+      ringStyle={style.ring_style}
+      isActive={isActive}
+    />
   );
 }

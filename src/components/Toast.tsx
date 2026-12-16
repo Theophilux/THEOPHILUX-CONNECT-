@@ -6,6 +6,7 @@ export interface ToastItem {
   id: string;
   message: string;
   variant: ToastVariant;
+  onAction?: () => void;
 }
 
 interface ToastProps {
@@ -40,13 +41,24 @@ export function Toast({ toast, onDismiss }: ToastProps) {
   return (
     <div
       role="status"
-      className={`pointer-events-auto flex items-start gap-3 rounded-2xl border px-4 py-3 shadow-xl backdrop-blur-md ${styles[toast.variant]}`}
+      onClick={() => {
+        if (toast.onAction) {
+          toast.onAction();
+          onDismiss(toast.id);
+        }
+      }}
+      className={`pointer-events-auto flex items-start gap-3 rounded-2xl border px-4 py-3 shadow-xl backdrop-blur-md ${styles[toast.variant]} ${
+        toast.onAction ? 'cursor-pointer hover:brightness-110' : ''
+      }`}
     >
       <Icon size={18} className={`mt-0.5 shrink-0 ${iconColor[toast.variant]}`} aria-hidden="true" />
       <p className="flex-1 text-sm font-medium leading-snug">{toast.message}</p>
       <button
         type="button"
-        onClick={() => onDismiss(toast.id)}
+        onClick={(e) => {
+          e.stopPropagation();
+          onDismiss(toast.id);
+        }}
         aria-label="Dismiss notification"
         className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-white/60 transition-colors hover:bg-white/10 hover:text-white"
       >

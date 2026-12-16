@@ -2,6 +2,7 @@ import { Check, Copy, Download, Send, Share2, Trophy, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useEffect, useState } from 'react';
 import { useToast } from '../../hooks/useToast';
+import { buildAppShareUrl } from '../../lib/cache';
 import { generateCaptionShareCardBlob, type ShareCardPayload } from '../../lib/captionShareCard';
 import { SendToFriendSheet } from '../SendToFriendSheet';
 
@@ -27,8 +28,8 @@ export function CaptionShareModal({
 
   // Never expose private member data or private community content in external links
   const shareUrl = isPrivateScope
-    ? `${window.location.origin}/games/caption-this`
-    : `${window.location.origin}/games/caption-this?challenge=${encodeURIComponent(challengeId)}`;
+    ? buildAppShareUrl('/games/caption-this')
+    : buildAppShareUrl(`/games/caption-this?challenge=${encodeURIComponent(challengeId)}`);
 
   const rankPrefix =
     payload.rank === 1

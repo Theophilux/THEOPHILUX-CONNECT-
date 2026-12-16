@@ -1,7 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getCached, setCached, updateBadgeCounts } from '../lib/cache';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { ConversationInboxItem } from '../lib/types';
 import { useAuth } from './useAuth';
+import { useToast } from './useToast';
+
+const INBOX_CACHE_MAX_AGE = 5 * 60 * 1000;
 
 export function notifyInboxRefresh() {
   if (typeof window !== 'undefined') {
@@ -9,12 +13,32 @@ export function notifyInboxRefresh() {
   }
 }
 
+function sortInbox(items: ConversationInboxItem[]): ConversationInboxItem[] {
+  return [...items].sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    const ta = a.last_at ? new Date(a.last_at).getTime() : 0;
+    const tb = b.last_at ? new Date(b.last_at).getTime() : 0;
+    return tb - ta;
+  });
+}
+
 export function useConversations() {
   const { user } = useAuth();
-  const [conversations, setConversations] = useState<ConversationInboxItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { showToast } = useToast();
+  const cacheKey = user ? `inbox_${user.id}` : '';
+  const initialCached = cacheKey
+    ? getCached<ConversationInboxItem[]>(cacheKey, INBOX_CACHE_MAX_AGE)
+    : null;
+
+  const [conversations, setConversations] = useState<ConversationInboxItem[]>(
+    () => initialCached ?? []
+  );
+  const [loading, setLoading] = useState(!initialCached);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const hasDataRef = useRef((initialCached?.length ?? 0) > 0);
+  hasDataRef.current = conversations.length > 0;
 
   const fetchConversations = useCallback(
     async (isRefresh = false) => {
@@ -33,15 +57,11 @@ export function useConversations() {
         const { data, error: rpcErr } = await supabase.rpc('my_conversations');
         if (rpcErr) throw rpcErr;
 
-        const rows = ((data ?? []) as ConversationInboxItem[]).sort((a, b) => {
-          const ta = a.last_at ? new Date(a.last_at).getTime() : 0;
-          const tb = b.last_at ? new Date(b.last_at).getTime() : 0;
-          return tb - ta;
-        });
-
-        setConversations(rows);
+        const sorted = sortInbox((data ?? []) as ConversationInboxItem[]);
+        setConversations(sorted);
+        setCached(`inbox_${user.id}`, sorted);
       } catch {
-        setError('Could not load your chats right now.');
+        setError((prev) => (hasDataRef.current ? prev : 'Could not load your chats right now.'));
       } finally {
         setLoading(false);
         setRefreshing(false);
@@ -51,9 +71,20 @@ export function useConversations() {
   );
 
   useEffect(() => {
-    setLoading(true);
+    if (!user) {
+      setConversations([]);
+      setLoading(false);
+      return;
+    }
+    const cached = getCached<ConversationInboxItem[]>(`inbox_${user.id}`, INBOX_CACHE_MAX_AGE);
+    if (cached) {
+      setConversations(cached);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     fetchConversations(false);
-  }, [fetchConversations]);
+  }, [fetchConversations, user]);
 
   // Realtime refresh when any message arrives or local read/send occurs
   useEffect(() => {
@@ -74,6 +105,13 @@ export function useConversations() {
           fetchConversations(false);
         }
       )
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'messages' },
+        () => {
+          fetchConversations(false);
+        }
+      )
       .subscribe();
 
     return () => {
@@ -82,9 +120,104 @@ export function useConversations() {
     };
   }, [fetchConversations, user]);
 
+  // Unread badge ignores muted chats
   const totalUnread = useMemo(
-    () => conversations.reduce((sum, c) => sum + Math.max(0, Number(c.unread_count ?? 0)), 0),
+    () =>
+      conversations.reduce(
+        (sum, c) => (c.muted ? sum : sum + Math.max(0, Number(c.unread_count ?? 0))),
+        0
+      ),
     [conversations]
+  );
+
+  useEffect(() => {
+    updateBadgeCounts({ unreadChats: totalUnread });
+  }, [totalUnread]);
+
+  const togglePin = useCallback(
+    async (conversationId: string) => {
+      if (!user || !isSupabaseConfigured) return;
+      const target = conversations.find((c) => c.conversation_id === conversationId);
+      if (!target) return;
+
+      const nextPinned = !Boolean(target.pinned);
+      const prev = conversations;
+
+      setConversations((curr) =>
+        sortInbox(
+          curr.map((c) =>
+            c.conversation_id === conversationId ? { ...c, pinned: nextPinned } : c
+          )
+        )
+      );
+
+      try {
+        const { error: updErr } = await supabase
+          .from('conversation_members')
+          .update({ pinned: nextPinned })
+          .eq('conversation_id', conversationId)
+          .eq('user_id', user.id);
+        if (updErr) throw updErr;
+        showToast(nextPinned ? 'Chat pinned 📌' : 'Chat unpinned', 'info');
+      } catch {
+        setConversations(prev);
+        showToast('Could not update pin state.', 'error');
+      }
+    },
+    [conversations, showToast, user]
+  );
+
+  const toggleMute = useCallback(
+    async (conversationId: string) => {
+      if (!user || !isSupabaseConfigured) return;
+      const target = conversations.find((c) => c.conversation_id === conversationId);
+      if (!target) return;
+
+      const nextMuted = !Boolean(target.muted);
+      const prev = conversations;
+
+      setConversations((curr) =>
+        curr.map((c) =>
+          c.conversation_id === conversationId ? { ...c, muted: nextMuted } : c
+        )
+      );
+
+      try {
+        const { error: updErr } = await supabase
+          .from('conversation_members')
+          .update({ muted: nextMuted })
+          .eq('conversation_id', conversationId)
+          .eq('user_id', user.id);
+        if (updErr) throw updErr;
+        showToast(nextMuted ? 'Notifications muted 🔕' : 'Notifications unmuted 🔔', 'info');
+      } catch {
+        setConversations(prev);
+        showToast('Could not update mute setting.', 'error');
+      }
+    },
+    [conversations, showToast, user]
+  );
+
+  const leaveConversation = useCallback(
+    async (conversationId: string) => {
+      if (!user || !isSupabaseConfigured) return false;
+      const prev = conversations;
+      setConversations((curr) => curr.filter((c) => c.conversation_id !== conversationId));
+
+      try {
+        const { error: rpcErr } = await supabase.rpc('leave_conversation', {
+          cid: conversationId,
+        });
+        if (rpcErr) throw rpcErr;
+        showToast('Chat removed', 'info');
+        return true;
+      } catch {
+        setConversations(prev);
+        showToast('Class chats must be left from the class page.', 'error');
+        return false;
+      }
+    },
+    [conversations, showToast, user]
   );
 
   const refresh = useCallback(async () => {
@@ -98,5 +231,8 @@ export function useConversations() {
     refreshing,
     error,
     refresh,
+    togglePin,
+    toggleMute,
+    leaveConversation,
   };
 }

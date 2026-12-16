@@ -1,6 +1,7 @@
 import { ArrowLeft, Loader2 } from 'lucide-react';
 import { useState } from 'react';
 import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
+import { BottomNav } from '../components/BottomNav';
 import { GradientButton } from '../components/GradientButton';
 import { MobileShell } from '../components/MobileShell';
 import { useDatingProfile, useIsAdultUser } from '../hooks/useDating';
@@ -53,7 +54,7 @@ export function Dating() {
   }
 
   return (
-    <MobileShell>
+    <MobileShell withBottomNavPadding>
       <div className="flex flex-1 flex-col">
         {/* Top Bar */}
         <header className="sticky top-0 z-30 border-b border-black/6 dark:border-white/8 bg-[#F6F6FA]/92 dark:bg-[#0B0B12]/92 px-4 pt-2.5 pb-2.5 backdrop-blur-md space-y-2.5">
@@ -162,6 +163,7 @@ export function Dating() {
           <Safety />
         )}
       </div>
+      <BottomNav />
     </MobileShell>
   );
 }

@@ -49,37 +49,73 @@ export async function loadCsvShengEntries(forceReload = false): Promise<ShengEnt
     return cachedEntries;
   }
 
-  const res = await fetch(CSV_SHENG_PATH, { cache: 'no-cache' });
-  if (!res.ok) {
-    throw new Error('Could not load the Sheng words list right now.');
+  const fallbackEntries: ShengEntry[] = [
+    { no: 1, word: 'Sheng', meaning: 'Kenyan urban slang' },
+    { no: 2, word: 'Niaje', meaning: 'How are you / Hello' },
+    { no: 3, word: 'Vipi', meaning: 'How is it / Hi' },
+    { no: 4, word: 'Msee', meaning: 'Guy / Friend / Person' },
+    { no: 5, word: 'Matza', meaning: 'Matatu / Bus' },
+    { no: 6, word: 'Rada', meaning: 'What is up / Situation' },
+    { no: 7, word: 'Chipo', meaning: 'Chips / French fries' },
+    { no: 8, word: 'Chochoro', meaning: 'Alleyway / Backstreet' },
+    { no: 9, word: 'Majuu', meaning: 'Abroad / Overseas' },
+    { no: 10, word: 'Doh', meaning: 'Money / Cash' },
+    { no: 11, word: 'Form', meaning: 'Plan / What is happening' },
+    { no: 12, word: 'Buda', meaning: 'Old man / Father / Friend' },
+    { no: 13, word: 'Yule', meaning: 'That one' },
+    { no: 14, word: 'Gachora', meaning: 'Informant / Snoop' },
+    { no: 15, word: 'Takataka', meaning: 'Rubbish / Trash' },
+    { no: 16, word: 'Nduthi', meaning: 'Motorcycle taxi / Boda boda' },
+    { no: 17, word: 'Sato', meaning: 'Saturday' },
+    { no: 18, word: 'Wasee', meaning: 'Guys / People' },
+    { no: 19, word: 'Kwani', meaning: 'Why / Is it that' },
+    { no: 20, word: 'Kubaff', meaning: 'Foolish / Idiot' },
+    { no: 21, word: 'Gari', meaning: 'Car' },
+    { no: 22, word: 'Kula', meaning: 'Eat' },
+    { no: 23, word: 'Mnyama', meaning: 'Beast / Pro' },
+    { no: 24, word: 'Fegi', meaning: 'Cigarette' },
+    { no: 25, word: 'Patanisho', meaning: 'Reconciliation' },
+    { no: 26, word: 'Kuom', meaning: 'To drink alcohol' },
+    { no: 27, word: 'Mangoma', meaning: 'Music tracks / Songs' },
+    { no: 28, word: 'Kachumbari', meaning: 'Tomato and onion salad' },
+    { no: 29, word: 'Kapiiru', meaning: 'Commoner / Ordinary person' },
+    { no: 30, word: 'Inama', meaning: 'Bend down / Dance style' },
+  ];
+
+  try {
+    const res = await fetch(CSV_SHENG_PATH, { cache: 'no-cache' });
+    if (!res.ok) {
+      cachedEntries = fallbackEntries;
+      return fallbackEntries;
+    }
+
+    const rawText = await res.text();
+    const cleanText = rawText.replace(/^\uFEFF/, '');
+    const lines = cleanText.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    if (lines.length <= 1) {
+      cachedEntries = fallbackEntries;
+      return fallbackEntries;
+    }
+
+    const entries: ShengEntry[] = [];
+    for (let i = 1; i < lines.length; i += 1) {
+      const cols = parseCsvLine(lines[i]);
+      if (cols.length < 3) continue;
+
+      const no = Number(cols[0]) || i;
+      const word = cols[1];
+      const meaning = cols[2];
+      if (!word || !meaning) continue;
+
+      entries.push({ no, word, meaning });
+    }
+
+    cachedEntries = entries.length > 0 ? entries : fallbackEntries;
+    return cachedEntries;
+  } catch {
+    cachedEntries = fallbackEntries;
+    return fallbackEntries;
   }
-
-  const rawText = await res.text();
-  const cleanText = rawText.replace(/^\uFEFF/, '');
-  const lines = cleanText.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  if (lines.length <= 1) {
-    throw new Error('No Sheng entries found.');
-  }
-
-  const entries: ShengEntry[] = [];
-  for (let i = 1; i < lines.length; i += 1) {
-    const cols = parseCsvLine(lines[i]);
-    if (cols.length < 3) continue;
-
-    const no = Number(cols[0]) || i;
-    const word = cols[1];
-    const meaning = cols[2];
-    if (!word || !meaning) continue;
-
-    entries.push({ no, word, meaning });
-  }
-
-  if (entries.length === 0) {
-    throw new Error('No valid Sheng entries found.');
-  }
-
-  cachedEntries = entries;
-  return entries;
 }
 
 /**

@@ -2,7 +2,7 @@ import confetti from 'canvas-confetti';
 import { ArrowLeft, PartyPopper } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Avatar } from '../components/Avatar';
 import { GradientButton } from '../components/GradientButton';
 import { Logo } from '../components/Logo';
@@ -15,6 +15,12 @@ import { SignUpStep4Avatar } from '../components/signup/SignUpStep4Avatar';
 import { SignUpStep5Contacts } from '../components/signup/SignUpStep5Contacts';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
+import {
+  clearPendingReferral,
+  getPendingReferral,
+  savePendingReferral,
+  WELCOME_TOUR_PENDING_KEY,
+} from '../lib/config';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { SignUpFormData } from '../lib/types';
 import {
@@ -59,6 +65,7 @@ const INITIAL_FORM: SignUpFormData = {
 
 export function SignUpPage() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { refreshProfile } = useAuth();
   const { showToast } = useToast();
 
@@ -70,6 +77,18 @@ export function SignUpPage() {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [completed, setCompleted] = useState(false);
   const [needsEmailConfirm, setNeedsEmailConfirm] = useState(false);
+
+  const urlRefParam =
+    searchParams.get('ref') ||
+    (typeof window !== 'undefined'
+      ? new URLSearchParams(window.location.search).get('ref')
+      : null);
+
+  useEffect(() => {
+    if (urlRefParam) {
+      savePendingReferral(urlRefParam);
+    }
+  }, [urlRefParam]);
 
   const updateForm = (patch: Partial<SignUpFormData>) => {
     setForm((prev) => ({ ...prev, ...patch }));
@@ -270,9 +289,30 @@ export function SignUpPage() {
           .update({ whatsapp_visibility: form.whatsappVisibility })
           .eq('user_id', createdUser.id);
 
+        const pendingRef = (urlRefParam || getPendingReferral() || '').trim().replace(/^@/, '').toLowerCase();
+        if (pendingRef && pendingRef !== form.username.trim().toLowerCase()) {
+          try {
+            const { data: claimed } = await supabase.rpc('claim_referral', {
+              ref_username: pendingRef,
+            });
+            if (Number(claimed) === 1) {
+              showToast('Referral linked! Complete your first challenge to earn +10 XP 🎯', 'success');
+            }
+          } catch {
+            // ignore referral RPC error quietly
+          } finally {
+            clearPendingReferral();
+          }
+        }
+
         await refreshProfile();
       }
 
+      try {
+        window.localStorage.setItem(WELCOME_TOUR_PENDING_KEY, '1');
+      } catch {
+        // ignore storage errors
+      }
       setCompleted(true);
     } catch (err) {
       setSubmitError(getFriendlyAuthError(err));

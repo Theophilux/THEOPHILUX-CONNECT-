@@ -1,6 +1,7 @@
 import { Dices, Flame, Loader2, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useEffect, useState } from 'react';
+import { mapAssignOrVerifyError, notifyAssignmentsRefresh } from '../hooks/useAssignments';
 import { useToast } from '../hooks/useToast';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { ChallengeStatus } from '../lib/types';
@@ -70,10 +71,11 @@ export function DateDareSheet({
       if (rpcErr) throw rpcErr;
 
       await onSendChatText(`💘 Date dare: ${dare.title}`);
+      notifyAssignmentsRefresh();
       showToast(`Date dare sent to ${matchName}! 🎲`, 'success');
       onClose();
-    } catch {
-      showToast('Could not send that date dare right now.', 'error');
+    } catch (err) {
+      showToast(mapAssignOrVerifyError(err), 'error');
     } finally {
       setAssigningId(null);
     }
@@ -97,19 +99,24 @@ export function DateDareSheet({
         onClick={(e) => e.stopPropagation()}
         className="flex h-[72dvh] w-full max-w-[460px] flex-col rounded-t-3xl sm:rounded-3xl border-t sm:border border-black/10 dark:border-white/12 bg-white dark:bg-[#15151F] shadow-2xl"
       >
-        <div className="flex items-center justify-between border-b border-black/6 dark:border-white/8 px-4 py-3">
-          <div className="flex items-center gap-2">
-            <Dices size={18} className="text-[#EC4899]" />
-            <h2 className="font-display text-base font-bold">Send a Date Dare</h2>
+        <div className="border-b border-black/6 dark:border-white/8 px-4 py-3 space-y-1">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Dices size={18} className="text-[#EC4899]" />
+              <h2 className="font-display text-base font-bold">Send a Date Dare</h2>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close date dares"
+              className="flex h-11 w-11 -mr-2 items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+            >
+              <X size={18} />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close date dares"
-            className="flex h-11 w-11 items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
-          >
-            <X size={18} />
-          </button>
+          <p className="text-[11px] text-[#76768C] dark:text-[#9898B0]">
+            They submit proof, and both of you earn XP once you approve 💜
+          </p>
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
@@ -141,7 +148,7 @@ export function DateDareSheet({
                   <div className="flex items-center gap-2 text-xs text-[#F59E0B] font-bold tabular-nums">
                     <span className="inline-flex items-center gap-0.5">
                       <Flame size={12} className="fill-[#F59E0B]" />
-                      +{dare.xp} XP
+                      +{dare.xp}+5 XP after approval
                     </span>
                     <span>·</span>
                     <span>3 day deadline</span>

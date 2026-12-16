@@ -1,7 +1,9 @@
-import { ImagePlus, Plus, Search, Users, X } from 'lucide-react';
+import { ArrowLeft, ImagePlus, Plus, Search, Users, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
+import { BottomNav } from '../components/BottomNav';
 import { GradientButton } from '../components/GradientButton';
+import { MobileShell } from '../components/MobileShell';
 import { TextInput } from '../components/TextInput';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
@@ -11,6 +13,7 @@ import type { ClassItem } from '../lib/types';
 
 export function Classes() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { user } = useAuth();
   const { showToast } = useToast();
 
@@ -21,13 +24,22 @@ export function Classes() {
   const [busyClassId, setBusyClassId] = useState<string | null>(null);
 
   // Create class modal state
-  const [createOpen, setCreateOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState(() => searchParams.get('create') === '1');
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
   const [coverBlob, setCoverBlob] = useState<Blob | null>(null);
   const [coverPreview, setCoverPreview] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const coverInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (searchParams.get('create') === '1') {
+      setCreateOpen(true);
+      const next = new URLSearchParams(searchParams);
+      next.delete('create');
+      setSearchParams(next, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
 
   const loadClasses = useCallback(async () => {
     if (!user || !isSupabaseConfigured) {
@@ -466,5 +478,30 @@ export function Classes() {
         </div>
       )}
     </main>
+  );
+}
+
+export function ClassesPage() {
+  const navigate = useNavigate();
+
+  return (
+    <MobileShell withBottomNavPadding>
+      <div className="flex flex-1 flex-col">
+        <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-black/6 dark:border-white/8 bg-[#F6F6FA]/95 dark:bg-[#0B0B12]/95 px-4 backdrop-blur-md">
+          <button
+            type="button"
+            onClick={() => (window.history.length > 1 ? navigate(-1) : navigate('/home'))}
+            aria-label="Go back"
+            className="flex h-11 w-11 -ml-2 items-center justify-center rounded-full text-[#525266] dark:text-[#B4B4C7] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+          >
+            <ArrowLeft size={20} />
+          </button>
+          <h1 className="font-display text-base font-bold">Classes</h1>
+          <div className="w-11" aria-hidden="true" />
+        </header>
+        <Classes />
+      </div>
+      <BottomNav />
+    </MobileShell>
   );
 }

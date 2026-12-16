@@ -1,4 +1,4 @@
-import { ArrowUp, Crown, Loader2, Menu, RefreshCw, Search, Video } from 'lucide-react';
+import { ArrowUp, Heart, Loader2, RefreshCw, Send } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useRef, useState, type TouchEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -10,42 +10,14 @@ import { MobileShell } from '../components/MobileShell';
 import { PostCard } from '../components/PostCard';
 import { StoriesRow } from '../components/StoriesRow';
 import { StoryViewer } from '../components/StoryViewer';
-import { useAuth } from '../hooks/useAuth';
-import { useIsAdultUser } from '../hooks/useDating';
+import { useConversations } from '../hooks/useConversations';
 import { useFeed, type FeedTab } from '../hooks/useFeed';
-import { fetchCaptionPermissions } from '../lib/captionThis';
+import { useNotifications } from '../hooks/useNotifications';
 import type { FeedPost, StoryGroup } from '../lib/types';
 
 export function Home() {
   const navigate = useNavigate();
-  const { user, isOwner } = useAuth();
-  const { ready: adultReady, isAdult } = useIsAdultUser();
-  const [hasAdminAccess, setHasAdminAccess] = useState(isOwner);
-
-  useEffect(() => {
-    if (!user) {
-      setHasAdminAccess(false);
-      return;
-    }
-    if (isOwner) {
-      setHasAdminAccess(true);
-    }
-    let active = true;
-    fetchCaptionPermissions()
-      .then((p) => {
-        if (active) {
-          setHasAdminAccess(
-            isOwner || p.is_founder || p.is_global_admin || p.is_community_admin
-          );
-        }
-      })
-      .catch(() => {
-        if (active) setHasAdminAccess(isOwner);
-      });
-    return () => {
-      active = false;
-    };
-  }, [isOwner, user]);
+  const { unreadCount } = useNotifications();
 
   const [tab, setTab] = useState<FeedTab>('for_you');
   const {
@@ -59,6 +31,9 @@ export function Home() {
     refresh,
     loadMore,
     toggleLike,
+    toggleSave,
+    updatePostLocal,
+    hidePostLocal,
     deletePost,
     removePostsByUser,
     incrementCommentCount,
@@ -70,13 +45,17 @@ export function Home() {
   } | null>(null);
   const [storiesRefreshTick, setStoriesRefreshTick] = useState(0);
   const [activeCommentsPost, setActiveCommentsPost] = useState<FeedPost | null>(null);
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const { totalUnread } = useConversations();
 
-  // Pull-to-refresh state
+  useEffect(() => {
+    const onStoriesRefresh = () => setStoriesRefreshTick((n) => n + 1);
+    window.addEventListener('tc:stories-refresh', onStoriesRefresh);
+    return () => window.removeEventListener('tc:stories-refresh', onStoriesRefresh);
+  }, []);
+
   const touchStartYRef = useRef<number | null>(null);
   const [pullDistance, setPullDistance] = useState(0);
 
-  // Infinite scroll sentinel
   const sentinelRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = sentinelRef.current;
@@ -134,119 +113,45 @@ export function Home() {
         onTouchEnd={handleTouchEnd}
         className="flex flex-1 flex-col"
       >
-        {/* Sticky Top Bar */}
-        <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-black/6 dark:border-white/8 bg-[#F6F6FA]/92 dark:bg-[#0B0B12]/92 px-4 backdrop-blur-md">
-          <Logo size="sm" />
+        {/* Sticky Top Bar (Instagram Style) */}
+        <header className="sticky top-0 z-30 flex h-14 items-center justify-between border-b border-black/6 dark:border-white/8 bg-[#F6F6FA]/95 dark:bg-[#0B0B12]/95 px-4 backdrop-blur-md">
+          <div
+            className="flex items-center gap-1 cursor-pointer"
+            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+          >
+            <Logo size="sm" />
+          </div>
 
-          <div className="flex items-center gap-1.5">
-            {hasAdminAccess && (
-              <button
-                type="button"
-                onClick={() => navigate('/games/caption-this?tab=admin')}
-                aria-label="Open Owner Admin Studio"
-                title="Owner & Admin Studio"
-                className="flex h-11 w-11 items-center justify-center rounded-full bg-[#F59E0B]/15 text-[#F59E0B] hover:bg-[#F59E0B]/25 transition-colors cursor-pointer"
-              >
-                <Crown size={19} />
-              </button>
-            )}
+          <div className="flex items-center gap-0.5">
+            {/* Notifications Heart with Realtime Unread Badge */}
             <button
               type="button"
-              onClick={() => navigate('/reels')}
-              aria-label="Open Reels"
-              title="Reels Feed"
-              className="flex h-11 w-11 items-center justify-center rounded-full text-[#111118] dark:text-[#F5F5FA] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+              onClick={() => navigate('/notifications')}
+              aria-label="Notifications"
+              className="relative flex h-11 w-11 items-center justify-center rounded-full text-[#111118] dark:text-[#F5F5FA] hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer"
             >
-              <Video size={20} />
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/search')}
-              aria-label="Search people"
-              className="flex h-11 w-11 items-center justify-center rounded-full text-[#111118] dark:text-[#F5F5FA] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
-            >
-              <Search size={21} />
-            </button>
-            {adultReady && isAdult && (
-              <button
-                type="button"
-                onClick={() => navigate('/dating')}
-                aria-label="Open Dating"
-                className="flex h-11 w-11 items-center justify-center rounded-full bg-brand-gradient text-lg text-white shadow-brand-glow transition-transform active:scale-95 cursor-pointer"
-              >
-                <span aria-hidden="true">💘</span>
-              </button>
-            )}
-
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => setMoreMenuOpen((p) => !p)}
-                aria-label="More menu"
-                title="More Features"
-                className="flex h-11 w-11 items-center justify-center rounded-full text-[#111118] dark:text-[#F5F5FA] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
-              >
-                <Menu size={21} />
-              </button>
-
-              {moreMenuOpen && (
-                <>
-                  <div
-                    className="fixed inset-0 z-20"
-                    onClick={() => setMoreMenuOpen(false)}
-                    aria-hidden="true"
-                  />
-                  <div className="absolute right-0 top-12 z-30 w-52 overflow-hidden rounded-2xl border border-black/10 dark:border-white/12 bg-white dark:bg-[#15151F] shadow-2xl py-2 space-y-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        navigate('/dating');
-                      }}
-                      className="flex min-h-[44px] w-full items-center gap-3 px-4 text-sm font-semibold hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
-                    >
-                      <span className="text-lg">💘</span>
-                      <span>Dating 18+ 💘</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        navigate('/reels');
-                      }}
-                      className="flex min-h-[44px] w-full items-center gap-3 px-4 text-sm font-semibold hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
-                    >
-                      <Video size={17} className="text-[#EC4899]" />
-                      <span>Reels Feed</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setMoreMenuOpen(false);
-                        navigate('/challenges?tab=games');
-                      }}
-                      className="flex min-h-[44px] w-full items-center gap-3 px-4 text-sm font-semibold hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
-                    >
-                      <span className="text-lg">🎮</span>
-                      <span>Squad Games &amp; Trivia</span>
-                    </button>
-                    {hasAdminAccess && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMoreMenuOpen(false);
-                          navigate('/games/caption-this?tab=admin');
-                        }}
-                        className="flex min-h-[44px] w-full items-center gap-3 px-4 text-sm font-semibold text-[#F59E0B] hover:bg-[#F59E0B]/10 cursor-pointer"
-                      >
-                        <Crown size={17} />
-                        <span>Admin Studio</span>
-                      </button>
-                    )}
-                  </div>
-                </>
+              <Heart size={23} />
+              {unreadCount > 0 && (
+                <span className="absolute top-1.5 right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 text-[9.5px] font-bold leading-none text-white shadow-sm tabular-nums">
+                  {unreadCount > 99 ? '99+' : unreadCount}
+                </span>
               )}
-            </div>
+            </button>
+
+            {/* Direct Messages */}
+            <button
+              type="button"
+              onClick={() => navigate('/chats')}
+              aria-label="Direct messages"
+              className="relative flex h-11 w-11 items-center justify-center rounded-full text-[#111118] dark:text-[#F5F5FA] hover:bg-black/5 dark:hover:bg-white/10 transition-colors cursor-pointer"
+            >
+              <Send size={22} className="-rotate-12" />
+              {totalUnread > 0 && (
+                <span className="absolute top-1.5 -right-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-brand-gradient px-1 text-[9.5px] font-bold leading-none text-white shadow-sm tabular-nums">
+                  {totalUnread > 99 ? '99+' : totalUnread}
+                </span>
+              )}
+            </button>
           </div>
         </header>
 
@@ -358,15 +263,15 @@ export function Home() {
               </p>
               <p className="text-sm text-[#525266] dark:text-[#B4B4C7]">
                 {tab === 'following'
-                  ? 'Search for friends across all 47 counties and follow them to see their posts here.'
+                  ? 'Explore friends across all 47 counties and follow them to see their posts here.'
                   : 'Snap a photo or share a moment with the squad.'}
               </p>
               <div className="pt-1 flex justify-center">
                 <GradientButton
                   fullWidth={false}
-                  onClick={() => navigate(tab === 'following' ? '/search' : '/add')}
+                  onClick={() => navigate(tab === 'following' ? '/explore' : '/add')}
                 >
-                  {tab === 'following' ? 'Find friends' : 'Create post'}
+                  {tab === 'following' ? 'Explore friends' : 'Create post'}
                 </GradientButton>
               </div>
             </div>
@@ -377,9 +282,12 @@ export function Home() {
                   key={post.id}
                   post={post}
                   onToggleLike={toggleLike}
+                  onToggleSave={toggleSave}
                   onOpenComments={setActiveCommentsPost}
+                  onPostUpdated={updatePostLocal}
                   onDeletePost={deletePost}
                   onUserBlocked={removePostsByUser}
+                  onNotInterested={hidePostLocal}
                 />
               ))}
 
@@ -397,7 +305,7 @@ export function Home() {
         </main>
       </div>
 
-      <BottomNav />
+      {!storyViewerState && <BottomNav />}
 
       {storyViewerState && (
         <StoryViewer

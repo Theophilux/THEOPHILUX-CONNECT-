@@ -3,6 +3,7 @@ import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { DatingCandidate, DatingMatch, DatingProfile } from '../lib/types';
 import { calculateAgeFromDob } from '../lib/validators';
 import { useAuth } from './useAuth';
+import { notifyWalletRefresh } from './useWallet';
 
 function normalizeDatingProfile(row: Record<string, unknown>): DatingProfile {
   return {
@@ -287,6 +288,75 @@ export function useDatingDiscover(enabled: boolean) {
     [removeTopCard]
   );
 
+  const prependCandidate = useCallback((candidate: DatingCandidate) => {
+    setCards((prev) => [candidate, ...prev.filter((c) => c.user_id !== candidate.user_id)]);
+  }, []);
+
+  const rewindLastSwipe = useCallback(async (): Promise<DatingCandidate | null> => {
+    if (!user || !isSupabaseConfigured) {
+      throw new Error('Sign in required.');
+    }
+
+    const { data, error: rpcErr } = await supabase.rpc('dating_rewind');
+    if (rpcErr) {
+      const msg = String(rpcErr.message ?? '').toLowerCase();
+      if (msg.includes('no_token')) throw new Error('NO_TOKEN');
+      if (msg.includes('nothing_to_rewind')) throw new Error('NOTHING_TO_REWIND');
+      if (msg.includes('adult_only')) throw new Error('ADULT_ONLY');
+      throw new Error('Could not rewind last swipe right now.');
+    }
+
+    notifyWalletRefresh();
+
+    const rewoundId =
+      typeof data === 'string'
+        ? data
+        : String(
+            (Array.isArray(data) ? data[0]?.user_id ?? data[0] : data?.user_id ?? data) ?? ''
+          );
+
+    if (!rewoundId) {
+      await loadCandidates(false);
+      return null;
+    }
+
+    // Fetch rewound candidate details and prepend to top of stack
+    const [{ data: prof }, { data: dProf }] = await Promise.all([
+      supabase
+        .from('profiles')
+        .select('id, username, display_name, avatar_url, county, date_of_birth')
+        .eq('id', rewoundId)
+        .maybeSingle(),
+      supabase
+        .from('dating_profiles')
+        .select('user_id, headline, about, interests, photos, intent')
+        .eq('user_id', rewoundId)
+        .maybeSingle(),
+    ]);
+
+    if (prof) {
+      const dobCheck = calculateAgeFromDob(String(prof.date_of_birth ?? ''));
+      const candidate = normalizeCandidate({
+        user_id: rewoundId,
+        username: prof.username,
+        display_name: prof.display_name,
+        avatar_url: prof.avatar_url,
+        county: prof.county,
+        age_years: dobCheck.age || 18,
+        headline: dProf?.headline,
+        about: dProf?.about,
+        interests: dProf?.interests,
+        photos: dProf?.photos,
+        intent: dProf?.intent,
+      });
+      prependCandidate(candidate);
+      return candidate;
+    }
+
+    await loadCandidates(false);
+    return null;
+  }, [loadCandidates, prependCandidate, user]);
+
   return {
     cards,
     loading,
@@ -296,6 +366,8 @@ export function useDatingDiscover(enabled: boolean) {
     reload: () => loadCandidates(false),
     loadMore: () => loadCandidates(true),
     removeTopCard,
+    prependCandidate,
+    rewindLastSwipe,
     swipe,
   };
 }

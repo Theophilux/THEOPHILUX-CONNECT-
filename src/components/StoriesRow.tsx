@@ -1,12 +1,10 @@
-import { Loader2, Plus, X } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { Plus } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
 import { useAuth } from '../hooks/useAuth';
-import { useToast } from '../hooks/useToast';
-import { compressStoryImage } from '../lib/imageUtils';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
-import type { StoryGroup, StoryItem } from '../lib/types';
+import type { StoryAudience, StoryGroup, StoryItem } from '../lib/types';
 import { Avatar } from './Avatar';
-import { GradientButton } from './GradientButton';
+import { StoryCreator } from './stories/StoryCreator';
 
 const VIEWED_STORAGE_KEY = 'tc_viewed_stories';
 
@@ -38,20 +36,12 @@ interface StoriesRowProps {
 
 export function StoriesRow({ onOpenStories, refreshTrigger = 0 }: StoriesRowProps) {
   const { user, profile } = useAuth();
-  const { showToast } = useToast();
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const [myStories, setMyStories] = useState<StoryItem[]>([]);
   const [followingGroups, setFollowingGroups] = useState<StoryGroup[]>([]);
   const [loading, setLoading] = useState(true);
   const [viewedIds, setViewedIds] = useState<Set<string>>(() => getViewedStoryIds());
-
-  // Add story composer modal state
-  const [draftPreview, setDraftPreview] = useState<string | null>(null);
-  const [draftBlob, setDraftBlob] = useState<Blob | null>(null);
-  const [draftCaption, setDraftCaption] = useState('');
-  const [compressing, setCompressing] = useState(false);
-  const [uploading, setUploading] = useState(false);
+  const [creatorOpen, setCreatorOpen] = useState(false);
 
   const loadStories = useCallback(async () => {
     if (!user || !isSupabaseConfigured) {
@@ -60,75 +50,83 @@ export function StoriesRow({ onOpenStories, refreshTrigger = 0 }: StoriesRowProp
     }
 
     try {
-      const { data: followRows } = await supabase
-        .from('follows')
-        .select('following_id')
-        .eq('follower_id', user.id);
-
-      const followingIds = (followRows ?? []).map((r) => String(r.following_id));
-      const targetUserIds = Array.from(new Set([user.id, ...followingIds]));
-
-      const nowIso = new Date().toISOString();
       const { data: storyRows, error: storiesError } = await supabase
-        .from('stories')
-        .select('id, user_id, media_url, caption, created_at, expires_at')
-        .in('user_id', targetUserIds)
-        .gt('expires_at', nowIso)
+        .from('stories_feed')
+        .select(
+          'id, user_id, media_url, caption, created_at, expires_at, audience, poll_question, poll_a, poll_b, username, display_name, avatar_url, is_verified, seen_by_me, views_count, my_reaction'
+        )
         .order('created_at', { ascending: true });
 
       if (storiesError) throw storiesError;
 
-      const stories = (storyRows ?? []) as StoryItem[];
-      const mine = stories.filter((s) => s.user_id === user.id);
+      const localViewed = getViewedStoryIds();
+      setViewedIds(localViewed);
+
+      const rows = (storyRows ?? []) as Array<Record<string, unknown>>;
+      const mapped: Array<
+        StoryItem & {
+          username: string;
+          display_name: string;
+          avatar_url: string | null;
+          is_verified: boolean;
+        }
+      > = rows.map((r) => {
+        const id = String(r.id);
+        const serverSeen = Boolean(r.seen_by_me);
+        return {
+          id,
+          user_id: String(r.user_id),
+          media_url: String(r.media_url),
+          caption: r.caption ? String(r.caption) : null,
+          created_at: String(r.created_at),
+          expires_at: String(r.expires_at),
+          audience: (r.audience === 'close_friends' ? 'close_friends' : 'everyone') as StoryAudience,
+          poll_question: r.poll_question ? String(r.poll_question) : null,
+          poll_a: r.poll_a ? String(r.poll_a) : null,
+          poll_b: r.poll_b ? String(r.poll_b) : null,
+          seen_by_me: serverSeen || localViewed.has(id),
+          views_count: Number(r.views_count ?? 0),
+          my_reaction: r.my_reaction ? String(r.my_reaction) : null,
+          username: String(r.username ?? 'user'),
+          display_name: String(r.display_name ?? r.username ?? 'User'),
+          avatar_url: r.avatar_url ? String(r.avatar_url) : null,
+          is_verified: Boolean(r.is_verified),
+        };
+      });
+
+      const mine = mapped.filter((s) => s.user_id === user.id);
       setMyStories(mine);
 
-      const otherUserIds = Array.from(
-        new Set(stories.filter((s) => s.user_id !== user.id).map((s) => s.user_id))
-      );
+      const groupsByUser = new Map<string, StoryGroup>();
+      for (const item of mapped) {
+        if (item.user_id === user.id) continue;
+        const existing = groupsByUser.get(item.user_id);
+        const isUnseen = !item.seen_by_me;
+        const isCloseFriendsUnseen = isUnseen && item.audience === 'close_friends';
 
-      if (otherUserIds.length === 0) {
-        setFollowingGroups([]);
-        return;
+        if (!existing) {
+          groupsByUser.set(item.user_id, {
+            user_id: item.user_id,
+            username: item.username,
+            display_name: item.display_name,
+            avatar_url: item.avatar_url,
+            is_verified: item.is_verified,
+            stories: [item],
+            hasUnviewed: isUnseen,
+            hasCloseFriendsUnviewed: isCloseFriendsUnseen,
+          });
+        } else {
+          existing.stories.push(item);
+          if (isUnseen) existing.hasUnviewed = true;
+          if (isCloseFriendsUnseen) existing.hasCloseFriendsUnviewed = true;
+        }
       }
 
-      const { data: profileRows } = await supabase
-        .from('profiles')
-        .select('id, username, display_name, avatar_url')
-        .in('id', otherUserIds);
-
-      const profileMap = new Map(
-        (profileRows ?? []).map((p) => [
-          String(p.id),
-          {
-            username: String(p.username),
-            display_name: String(p.display_name),
-            avatar_url: p.avatar_url ? String(p.avatar_url) : null,
-          },
-        ])
+      const sortedGroups = Array.from(groupsByUser.values()).sort(
+        (a, b) => Number(b.hasUnviewed) - Number(a.hasUnviewed)
       );
 
-      const viewed = getViewedStoryIds();
-      setViewedIds(viewed);
-
-      const grouped = otherUserIds
-        .map((uid) => {
-          const userStories = stories.filter((s) => s.user_id === uid);
-          const prof = profileMap.get(uid);
-          if (!prof || userStories.length === 0) return null;
-          const hasUnviewed = userStories.some((s) => !viewed.has(s.id));
-          return {
-            user_id: uid,
-            username: prof.username,
-            display_name: prof.display_name,
-            avatar_url: prof.avatar_url,
-            stories: userStories,
-            hasUnviewed,
-          } satisfies StoryGroup;
-        })
-        .filter((g): g is StoryGroup => g !== null)
-        .sort((a, b) => Number(b.hasUnviewed) - Number(a.hasUnviewed));
-
-      setFollowingGroups(grouped);
+      setFollowingGroups(sortedGroups);
     } catch {
       // Quietly handle so stories row never blocks feed
     } finally {
@@ -140,79 +138,8 @@ export function StoriesRow({ onOpenStories, refreshTrigger = 0 }: StoriesRowProp
     loadStories();
   }, [loadStories, refreshTrigger]);
 
-  const handleFilePick = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
-    if (!file.type.startsWith('image/')) {
-      showToast('Pick a JPG, PNG, or WebP image for your story.', 'error');
-      return;
-    }
-
-    setCompressing(true);
-    try {
-      const reader = new FileReader();
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(new Error('Failed to read image'));
-        reader.readAsDataURL(file);
-      });
-
-      const { blob, previewUrl } = await compressStoryImage(dataUrl);
-      if (draftPreview) URL.revokeObjectURL(draftPreview);
-      setDraftBlob(blob);
-      setDraftPreview(previewUrl);
-      setDraftCaption('');
-    } catch {
-      showToast('Could not prepare that image. Try another photo.', 'error');
-    } finally {
-      setCompressing(false);
-    }
-  };
-
-  const handleCloseDraft = () => {
-    if (draftPreview) URL.revokeObjectURL(draftPreview);
-    setDraftPreview(null);
-    setDraftBlob(null);
-    setDraftCaption('');
-  };
-
-  const handlePublishStory = async () => {
-    if (!user || !draftBlob || !isSupabaseConfigured) return;
-
-    setUploading(true);
-    try {
-      const path = `${user.id}/stories/${Date.now()}.jpg`;
-      const { error: uploadError } = await supabase.storage
-        .from('posts')
-        .upload(path, draftBlob, { upsert: false, contentType: 'image/jpeg' });
-
-      if (uploadError) throw uploadError;
-
-      const { data: urlData } = supabase.storage.from('posts').getPublicUrl(path);
-      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-
-      const { error: insertError } = await supabase.from('stories').insert({
-        user_id: user.id,
-        media_url: urlData.publicUrl,
-        caption: draftCaption.trim() || null,
-        expires_at: expiresAt,
-      });
-
-      if (insertError) throw insertError;
-
-      showToast('Story posted! 🔥', 'success');
-      handleCloseDraft();
-      await loadStories();
-    } catch {
-      showToast('Could not post your story right now. Try again!', 'error');
-    } finally {
-      setUploading(false);
-    }
-  };
-
   const openViewerForGroup = (clickedIndex: number) => {
+    const myHasUnviewed = myStories.some((s) => !s.seen_by_me && !viewedIds.has(s.id));
     const myGroup: StoryGroup | null =
       myStories.length > 0 && user
         ? {
@@ -220,8 +147,12 @@ export function StoriesRow({ onOpenStories, refreshTrigger = 0 }: StoriesRowProp
             username: profile?.username || 'you',
             display_name: profile?.display_name || 'Your story',
             avatar_url: profile?.avatar_url ?? null,
+            is_verified: Boolean(profile?.is_verified),
             stories: myStories,
-            hasUnviewed: myStories.some((s) => !viewedIds.has(s.id)),
+            hasUnviewed: myHasUnviewed,
+            hasCloseFriendsUnviewed: myStories.some(
+              (s) => s.audience === 'close_friends' && !s.seen_by_me && !viewedIds.has(s.id)
+            ),
           }
         : null;
 
@@ -230,18 +161,11 @@ export function StoriesRow({ onOpenStories, refreshTrigger = 0 }: StoriesRowProp
   };
 
   const myName = profile?.display_name || user?.user_metadata?.display_name || 'You';
-  const myHasUnviewed = myStories.some((s) => !viewedIds.has(s.id));
+  const myHasUnviewed = myStories.some((s) => !s.seen_by_me && !viewedIds.has(s.id));
+  const myHasCloseFriends = myStories.some((s) => s.audience === 'close_friends');
 
   return (
     <>
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="image/*"
-        onChange={handleFilePick}
-        className="hidden"
-      />
-
       <section
         aria-label="Stories"
         className="border-b border-black/6 dark:border-white/8 py-3 px-4 overflow-x-auto no-scrollbar"
@@ -256,12 +180,14 @@ export function StoriesRow({ onOpenStories, refreshTrigger = 0 }: StoriesRowProp
                   if (myStories.length > 0) {
                     openViewerForGroup(0);
                   } else {
-                    fileInputRef.current?.click();
+                    setCreatorOpen(true);
                   }
                 }}
                 className={`flex h-16 w-16 items-center justify-center rounded-full p-[2.5px] transition-transform active:scale-95 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EC4899] ${
                   myStories.length > 0
-                    ? myHasUnviewed
+                    ? myHasCloseFriends
+                      ? 'bg-gradient-to-tr from-emerald-400 via-green-500 to-teal-400 shadow-sm'
+                      : myHasUnviewed
                       ? 'bg-brand-gradient shadow-brand-glow'
                       : 'bg-black/20 dark:bg-white/20'
                     : 'bg-black/10 dark:bg-white/12'
@@ -280,11 +206,11 @@ export function StoriesRow({ onOpenStories, refreshTrigger = 0 }: StoriesRowProp
 
               <button
                 type="button"
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => setCreatorOpen(true)}
                 aria-label="Add a new story"
                 className="absolute -right-0.5 -bottom-0.5 flex h-6 w-6 items-center justify-center rounded-full border-2 border-[#F6F6FA] dark:border-[#0B0B12] bg-brand-gradient text-white shadow-sm cursor-pointer active:scale-90"
               >
-                {compressing ? <Loader2 size={12} className="animate-spin" /> : <Plus size={13} strokeWidth={3} />}
+                <Plus size={13} strokeWidth={3} />
               </button>
             </div>
 
@@ -305,8 +231,17 @@ export function StoriesRow({ onOpenStories, refreshTrigger = 0 }: StoriesRowProp
           {/* Following users' stories */}
           {!loading &&
             followingGroups.map((group, idx) => {
-              const hasUnviewed = group.stories.some((s) => !viewedIds.has(s.id));
+              const hasUnseen = group.stories.some((s) => !s.seen_by_me && !viewedIds.has(s.id));
+              const hasCloseFriendsUnseen = group.stories.some(
+                (s) => s.audience === 'close_friends' && !s.seen_by_me && !viewedIds.has(s.id)
+              );
               const groupIndex = myStories.length > 0 ? idx + 1 : idx;
+
+              const ringClass = hasCloseFriendsUnseen
+                ? 'bg-gradient-to-tr from-emerald-400 via-green-500 to-teal-400 shadow-sm'
+                : hasUnseen
+                ? 'bg-brand-gradient shadow-brand-glow'
+                : 'bg-black/15 dark:bg-white/20';
 
               return (
                 <button
@@ -316,11 +251,7 @@ export function StoriesRow({ onOpenStories, refreshTrigger = 0 }: StoriesRowProp
                   className="flex w-16 shrink-0 flex-col items-center gap-1.5 cursor-pointer group focus-visible:outline-none"
                 >
                   <div
-                    className={`flex h-16 w-16 items-center justify-center rounded-full p-[2.5px] transition-transform group-active:scale-95 ${
-                      hasUnviewed
-                        ? 'bg-brand-gradient shadow-brand-glow'
-                        : 'bg-black/15 dark:bg-white/20'
-                    }`}
+                    className={`flex h-16 w-16 items-center justify-center rounded-full p-[2.5px] transition-transform group-active:scale-95 ${ringClass}`}
                   >
                     <div className="h-full w-full overflow-hidden rounded-full ring-2 ring-[#F6F6FA] dark:ring-[#0B0B12]">
                       <Avatar
@@ -341,51 +272,11 @@ export function StoriesRow({ onOpenStories, refreshTrigger = 0 }: StoriesRowProp
         </div>
       </section>
 
-      {/* Add Story Modal */}
-      {draftPreview && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Preview your story"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md p-4"
-        >
-          <div className="relative flex w-full max-w-[420px] flex-col overflow-hidden rounded-3xl border border-white/15 bg-[#15151F] text-white shadow-2xl">
-            <div className="flex items-center justify-between px-4 py-3 border-b border-white/10">
-              <h2 className="font-display text-sm font-bold">Share to your story</h2>
-              <button
-                type="button"
-                onClick={handleCloseDraft}
-                aria-label="Close story preview"
-                className="flex h-10 w-10 items-center justify-center rounded-full text-white/70 hover:bg-white/10 hover:text-white"
-              >
-                <X size={18} />
-              </button>
-            </div>
-
-            <div className="relative aspect-[9/14] max-h-[58dvh] w-full bg-black overflow-hidden">
-              <img
-                src={draftPreview}
-                alt="Story preview"
-                className="h-full w-full object-contain"
-              />
-            </div>
-
-            <div className="p-4 space-y-3">
-              <input
-                type="text"
-                maxLength={150}
-                placeholder="Add a caption (optional)..."
-                value={draftCaption}
-                onChange={(e) => setDraftCaption(e.target.value)}
-                className="w-full min-h-[44px] rounded-2xl border border-white/12 bg-[#0B0B12] px-4 text-sm text-white placeholder:text-white/45 focus:border-[#EC4899] focus:outline-none"
-              />
-              <GradientButton onClick={handlePublishStory} loading={uploading}>
-                Share story 🔥
-              </GradientButton>
-            </div>
-          </div>
-        </div>
-      )}
+      <StoryCreator
+        open={creatorOpen}
+        onClose={() => setCreatorOpen(false)}
+        onPublished={loadStories}
+      />
     </>
   );
 }

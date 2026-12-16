@@ -90,3 +90,38 @@ export function getDayKey(dateInput: string): string {
   if (Number.isNaN(d.getTime())) return dateInput;
   return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 }
+
+export function formatPresenceStatus(
+  lastSeenAt?: string | null
+): { isActiveNow: boolean; label: string } | null {
+  if (!lastSeenAt) return null;
+  const ts = new Date(lastSeenAt).getTime();
+  if (Number.isNaN(ts)) return null;
+
+  const diffMs = Math.max(0, Date.now() - ts);
+  const diffMins = Math.floor(diffMs / 60000);
+
+  if (diffMs <= 2 * 60 * 1000) {
+    return { isActiveNow: true, label: 'Active now' };
+  }
+  if (diffMins < 60) {
+    return { isActiveNow: false, label: `Active ${diffMins}m ago` };
+  }
+  const diffHours = Math.floor(diffMins / 60);
+  if (diffHours < 24) {
+    return { isActiveNow: false, label: `Active ${diffHours}h ago` };
+  }
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays < 7) {
+    return { isActiveNow: false, label: `Active ${diffDays}d ago` };
+  }
+  return null;
+}
+
+export function formatDurationSeconds(seconds?: number | null): string {
+  const total = Math.max(0, Math.round(seconds ?? 0));
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+

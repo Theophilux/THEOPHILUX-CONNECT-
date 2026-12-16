@@ -1,26 +1,41 @@
 import {
+  Archive,
   ArrowLeft,
   Ban,
+  Bookmark,
   Camera,
+  Check,
   ChevronRight,
+  Clock,
+  Copy,
   Crown,
+  Film,
   Flag,
   Grid3X3,
-  LogOut,
+  Layers,
+  Lock,
   MapPin,
+  Menu,
   MessageCircle,
-  Moon,
   MoreHorizontal,
-  Sun,
+  Pin,
+  Play,
+  QrCode,
+  Settings as SettingsIcon,
+  Share2,
+  Star,
+  Tag,
   UserCheck,
   UserPlus,
   X,
   Zap,
 } from 'lucide-react';
 import { AnimatePresence } from 'motion/react';
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
+import QRCode from 'qrcode';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Avatar } from '../components/Avatar';
+import { AvatarRing } from '../components/AvatarRing';
 import { BottomNav } from '../components/BottomNav';
 import { Chip } from '../components/Chip';
 import { CommentsSheet } from '../components/CommentsSheet';
@@ -28,17 +43,43 @@ import { GradientButton } from '../components/GradientButton';
 import { LevelBadge } from '../components/LevelBadge';
 import { MobileShell } from '../components/MobileShell';
 import { PostCard } from '../components/PostCard';
+import { RichText } from '../components/RichText';
+import { CloseFriendsManager } from '../components/stories/CloseFriendsManager';
+import { HighlightsRow } from '../components/stories/HighlightsRow';
 import { TextInput } from '../components/TextInput';
+import { TitleChip } from '../components/TitleChip';
+import { VerifiedBadge } from '../components/VerifiedBadge';
 import { useAuth } from '../hooks/useAuth';
 import { notifyInboxRefresh } from '../hooks/useConversations';
 import { useIsAdultUser } from '../hooks/useDating';
-import { useTheme } from '../hooks/useTheme';
+import {
+  cancelFollowRequestRpc,
+  fetchRelationshipStatus,
+  followUserRpc,
+  getFriendlyFollowError,
+  unfollowUser,
+} from '../hooks/useFollow';
+import { seedProfileStyles, useProfileStyle } from '../hooks/useProfileStyles';
 import { useToast } from '../hooks/useToast';
+import { buildAppShareUrl } from '../lib/cache';
 import { fetchCaptionPermissions } from '../lib/captionThis';
 import { cropAndCompressSquareAvatar } from '../lib/imageUtils';
 import { getBadgesForCount } from '../lib/levels';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
-import type { FeedPost, PersonSummary, Profile, ProfileStats, RelationOption } from '../lib/types';
+import type {
+  FeedPost,
+  FollowRelationStatus,
+  PersonSummary,
+  Profile,
+  ProfileStats,
+  RelationOption,
+  RelationshipStatus,
+} from '../lib/types';
+
+type ProfileTab = 'posts' | 'reels' | 'tagged' | 'saved';
+
+const FEED_POST_SELECT =
+  'id, user_id, class_id, media_url, media, caption, location, is_reel, comments_off, hide_likes, pinned, is_verified, saved_by_me, created_at, username, display_name, avatar_url, county, likes_count, comments_count, liked_by_me';
 
 const REPORT_REASONS = [
   'Spam or fake account',
@@ -48,19 +89,51 @@ const REPORT_REASONS = [
   'Something else',
 ] as const;
 
+function getAdminStartupFollowerBoost(): number {
+  const key = 'tc_admin_startup_followers_v1';
+  try {
+    const saved = window.localStorage.getItem(key);
+    if (saved) {
+      const n = Number(saved);
+      if (Number.isFinite(n) && n >= 10200 && n < 10300) return n;
+    }
+    const generated = 10200 + Math.floor(Math.random() * 90) + 10;
+    window.localStorage.setItem(key, String(generated));
+    return generated;
+  } catch {
+    return 10237;
+  }
+}
+
 export function Profile() {
   const { userId: paramUserId } = useParams<{ userId?: string }>();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
 
-  const { user, isOwner, refreshProfile, signOut } = useAuth();
+  const { user, isOwner, refreshProfile } = useAuth();
   const { ready: adultReady, isAdult } = useIsAdultUser();
-  const { theme, toggleTheme } = useTheme();
   const { showToast } = useToast();
 
   const targetUserId = paramUserId || user?.id || '';
   const isOwnProfile = Boolean(user && targetUserId === user.id);
   const [hasAdminAccess, setHasAdminAccess] = useState(isOwner);
+
+  const initialTabParam = searchParams.get('tab');
+  const [activeTab, setActiveTab] = useState<ProfileTab>(
+    initialTabParam === 'saved' && isOwnProfile
+      ? 'saved'
+      : initialTabParam === 'reels'
+      ? 'reels'
+      : initialTabParam === 'tagged'
+      ? 'tagged'
+      : 'posts'
+  );
+
+  useEffect(() => {
+    if (searchParams.get('tab') === 'saved' && isOwnProfile) {
+      setActiveTab('saved');
+    }
+  }, [isOwnProfile, searchParams]);
 
   useEffect(() => {
     if (!isOwnProfile || !user || !isSupabaseConfigured) {
@@ -89,26 +162,42 @@ export function Profile() {
   const [relation, setRelation] = useState<RelationOption | null>(null);
   const [stats, setStats] = useState<ProfileStats | null>(null);
   const [posts, setPosts] = useState<FeedPost[]>([]);
+  const [taggedPosts, setTaggedPosts] = useState<FeedPost[]>([]);
+  const [savedPosts, setSavedPosts] = useState<FeedPost[]>([]);
+  const [tabLoading, setTabLoading] = useState(false);
+
   const [completedChallengesCount, setCompletedChallengesCount] = useState<number>(0);
   const [whatsappNumber, setWhatsappNumber] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Follow & actions state
+  const [relStatus, setRelStatus] = useState<RelationshipStatus>({
+    status: 'none',
+    can_view: true,
+    is_private: false,
+  });
   const [followBusy, setFollowBusy] = useState(false);
   const [messageBusy, setMessageBusy] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [ownMenuOpen, setOwnMenuOpen] = useState(false);
+  const [closeFriendsOpen, setCloseFriendsOpen] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
   const [reportReason, setReportReason] = useState<string>(REPORT_REASONS[0]);
   const [actionBusy, setActionBusy] = useState(false);
 
-  // Followers / Following list sheet
+  // Share Profile + QR modal
+  const [shareProfileOpen, setShareProfileOpen] = useState(false);
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+  const [copiedProfileLink, setCopiedProfileLink] = useState(false);
+
+  // Followers / Following sheet
   const [listSheetType, setListSheetType] = useState<'followers' | 'following' | null>(null);
   const [listPeople, setListPeople] = useState<PersonSummary[]>([]);
+  const [listFollowStatus, setListFollowStatus] = useState<Record<string, FollowRelationStatus>>({});
   const [listLoading, setListLoading] = useState(false);
 
-  // Edit profile modal (own profile)
+  // Edit profile modal
   const [editOpen, setEditOpen] = useState(false);
   const [editDisplayName, setEditDisplayName] = useState('');
   const [editBio, setEditBio] = useState('');
@@ -118,7 +207,7 @@ export function Profile() {
   const [savingProfile, setSavingProfile] = useState(false);
   const editFileRef = useRef<HTMLInputElement>(null);
 
-  // Post viewer modal when tapping a grid thumbnail
+  // Post viewer modal
   const [viewerPostId, setViewerPostId] = useState<string | null>(() => searchParams.get('post'));
   const [activeCommentsPost, setActiveCommentsPost] = useState<FeedPost | null>(null);
   const viewerItemRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -133,10 +222,12 @@ export function Profile() {
     setError(null);
 
     try {
-      const [profileRes, statsRes, postsRes, submissionsRes] = await Promise.all([
+      const [profileRes, statsRes, postsRes, submissionsRes, relRes] = await Promise.all([
         supabase
           .from('profiles')
-          .select('id, username, display_name, avatar_url, bio, county, relation_id, xp')
+          .select(
+            'id, username, display_name, avatar_url, bio, county, relation_id, xp, is_verified, is_private, ring_style, custom_title'
+          )
           .eq('id', targetUserId)
           .maybeSingle(),
         supabase
@@ -146,15 +237,16 @@ export function Profile() {
           .maybeSingle(),
         supabase
           .from('feed_posts')
-          .select(
-            'id, user_id, class_id, media_url, caption, created_at, username, display_name, avatar_url, county, likes_count, comments_count, liked_by_me'
-          )
+          .select(FEED_POST_SELECT)
           .eq('user_id', targetUserId)
           .order('created_at', { ascending: false }),
         supabase
           .from('challenge_submissions')
           .select('challenge_id', { count: 'exact', head: true })
           .eq('user_id', targetUserId),
+        !isOwnProfile && user
+          ? fetchRelationshipStatus(targetUserId).catch(() => null)
+          : Promise.resolve(null),
       ]);
 
       if (profileRes.error) throw profileRes.error;
@@ -166,6 +258,43 @@ export function Profile() {
 
       const loadedProfile = profileRes.data as Profile;
       setProfile(loadedProfile);
+      seedProfileStyles([
+        {
+          id: loadedProfile.id,
+          ring_style: loadedProfile.ring_style,
+          custom_title: loadedProfile.custom_title,
+        },
+      ]);
+
+      const nextStats: ProfileStats = (statsRes.data as ProfileStats | null) ?? {
+        user_id: targetUserId,
+        followers_count: 0,
+        following_count: 0,
+        posts_count: (postsRes.data ?? []).length,
+        i_follow: false,
+      };
+      setStats(nextStats);
+
+      if (isOwnProfile) {
+        setRelStatus({
+          status: 'none',
+          can_view: true,
+          is_private: Boolean(loadedProfile.is_private),
+        });
+      } else if (relRes) {
+        setRelStatus({
+          status: relRes.status,
+          can_view: relRes.can_view,
+          is_private: relRes.is_private || Boolean(loadedProfile.is_private),
+        });
+      } else {
+        const isPriv = Boolean(loadedProfile.is_private);
+        setRelStatus({
+          status: nextStats.i_follow ? 'following' : 'none',
+          can_view: !isPriv || nextStats.i_follow,
+          is_private: isPriv,
+        });
+      }
 
       if (loadedProfile.relation_id) {
         const { data: relData } = await supabase
@@ -178,20 +307,9 @@ export function Profile() {
         setRelation(null);
       }
 
-      setStats(
-        (statsRes.data as ProfileStats | null) ?? {
-          user_id: targetUserId,
-          followers_count: 0,
-          following_count: 0,
-          posts_count: (postsRes.data ?? []).length,
-          i_follow: false,
-        }
-      );
-
       setPosts((postsRes.data ?? []) as FeedPost[]);
       setCompletedChallengesCount(Math.max(0, Number(submissionsRes.count ?? 0) || 0));
 
-      // Query contacts for WhatsApp button or own edit form
       const { data: contactRow } = await supabase
         .from('contacts')
         .select('whatsapp')
@@ -205,13 +323,93 @@ export function Profile() {
     } finally {
       setLoading(false);
     }
-  }, [isOwnProfile, targetUserId]);
+  }, [isOwnProfile, targetUserId, user]);
 
   useEffect(() => {
     loadProfileData();
   }, [loadProfileData]);
 
-  // Scroll to selected thumbnail post inside viewer modal
+  // Open edit modal if navigated from Settings -> Edit profile (?edit=1)
+  useEffect(() => {
+    if (searchParams.get('edit') === '1' && isOwnProfile && profile && !loading) {
+      setEditDisplayName(profile.display_name || '');
+      setEditBio(profile.bio || '');
+      setEditWhatsapp(whatsappNumber || '');
+      setEditAvatarBlob(null);
+      setEditAvatarPreview(profile.avatar_url);
+      setEditOpen(true);
+    }
+  }, [isOwnProfile, loading, profile, searchParams, whatsappNumber]);
+
+  // Fetch Tagged or Saved tabs when activated
+  useEffect(() => {
+    if (!targetUserId || !isSupabaseConfigured) return;
+    if (!isOwnProfile && relStatus.is_private && !relStatus.can_view) return;
+
+    if (activeTab === 'tagged') {
+      let cancelled = false;
+      setTabLoading(true);
+      (async () => {
+        try {
+          const { data } = await supabase.rpc('tagged_posts', {
+            uid: targetUserId,
+            lim: 36,
+            skip: 0,
+          });
+          if (!cancelled && Array.isArray(data)) {
+            setTaggedPosts(data as FeedPost[]);
+          }
+        } finally {
+          if (!cancelled) setTabLoading(false);
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (activeTab === 'saved' && isOwnProfile) {
+      let cancelled = false;
+      setTabLoading(true);
+      (async () => {
+        try {
+          const { data } = await supabase.rpc('saved_posts_list', { lim: 36, skip: 0 });
+          if (!cancelled && Array.isArray(data)) {
+            setSavedPosts(data as FeedPost[]);
+          }
+        } finally {
+          if (!cancelled) setTabLoading(false);
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [activeTab, isOwnProfile, relStatus.can_view, relStatus.is_private, targetUserId]);
+
+  // Generate QR code when Share Profile opens
+  const profileShareUrl = buildAppShareUrl(`/profile/${targetUserId}`);
+  useEffect(() => {
+    if (loading) return;
+    if (searchParams.get('section') === 'highlights') {
+      window.setTimeout(() => {
+        document
+          .getElementById('profile-highlights')
+          ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 120);
+    }
+  }, [loading, searchParams]);
+  useEffect(() => {
+    if (!shareProfileOpen || !targetUserId) return;
+    QRCode.toDataURL(profileShareUrl, {
+      width: 240,
+      margin: 2,
+      color: { dark: '#111118', light: '#FFFFFF' },
+    })
+      .then((url) => setQrDataUrl(url))
+      .catch(() => setQrDataUrl(null));
+  }, [profileShareUrl, shareProfileOpen, targetUserId]);
+
   useEffect(() => {
     if (!viewerPostId) return;
     const timer = window.setTimeout(() => {
@@ -220,36 +418,68 @@ export function Profile() {
     return () => window.clearTimeout(timer);
   }, [viewerPostId]);
 
+  // Pinned posts first in Posts grid
+  const sortedPosts = useMemo(() => {
+    return [...posts].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+  }, [posts]);
+
+  const reelPosts = useMemo(() => {
+    return posts.filter((p) => Boolean(p.is_reel));
+  }, [posts]);
+
+  const activeGridPosts = useMemo(() => {
+    if (activeTab === 'reels') return reelPosts;
+    if (activeTab === 'tagged') return taggedPosts;
+    if (activeTab === 'saved') return savedPosts;
+    return sortedPosts;
+  }, [activeTab, reelPosts, savedPosts, sortedPosts, taggedPosts]);
+
   const handleToggleFollow = async () => {
     if (!user || !profile || !stats || isOwnProfile || followBusy || !isSupabaseConfigured) return;
 
-    const nextFollow = !stats.i_follow;
     const prevStats = stats;
-
+    const prevRel = relStatus;
     setFollowBusy(true);
-    setStats({
-      ...stats,
-      i_follow: nextFollow,
-      followers_count: Math.max(0, stats.followers_count + (nextFollow ? 1 : -1)),
-    });
 
     try {
-      if (nextFollow) {
-        const { error: insErr } = await supabase
-          .from('follows')
-          .insert({ follower_id: user.id, following_id: profile.id });
-        if (insErr) throw insErr;
+      if (relStatus.status === 'requested') {
+        setRelStatus({ ...relStatus, status: 'none' });
+        await cancelFollowRequestRpc(profile.id);
+        showToast('Follow request cancelled', 'info');
+      } else if (relStatus.status === 'following' || stats.i_follow) {
+        setRelStatus({
+          ...relStatus,
+          status: 'none',
+          can_view: !relStatus.is_private,
+        });
+        setStats({
+          ...stats,
+          i_follow: false,
+          followers_count: Math.max(0, stats.followers_count - 1),
+        });
+        await unfollowUser(user.id, profile.id);
       } else {
-        const { error: delErr } = await supabase
-          .from('follows')
-          .delete()
-          .eq('follower_id', user.id)
-          .eq('following_id', profile.id);
-        if (delErr) throw delErr;
+        const resultStatus = await followUserRpc(profile.id);
+        if (resultStatus === 'requested') {
+          setRelStatus({ ...relStatus, status: 'requested' });
+          setStats({ ...stats, i_follow: false });
+          showToast('Follow request sent 🔒', 'info');
+        } else {
+          setRelStatus({ ...relStatus, status: 'following', can_view: true });
+          setStats({
+            ...stats,
+            i_follow: true,
+            followers_count: stats.followers_count + 1,
+          });
+          if (!prevRel.can_view) {
+            void loadProfileData();
+          }
+        }
       }
-    } catch {
+    } catch (err) {
       setStats(prevStats);
-      showToast('Could not update follow status right now.', 'error');
+      setRelStatus(prevRel);
+      showToast(getFriendlyFollowError(err), 'error');
     } finally {
       setFollowBusy(false);
     }
@@ -288,6 +518,10 @@ export function Profile() {
 
   const openFollowList = async (type: 'followers' | 'following') => {
     if (!targetUserId || !user || !isSupabaseConfigured) return;
+    if (!isOwnProfile && relStatus.is_private && !relStatus.can_view) {
+      showToast('This account is private 🔒. Follow to see their connections.', 'info');
+      return;
+    }
     setListSheetType(type);
     setListLoading(true);
     setListPeople([]);
@@ -312,18 +546,20 @@ export function Profile() {
       const [{ data: profilesData }, { data: myFollowingRows }] = await Promise.all([
         supabase
           .from('profiles')
-          .select('id, username, display_name, avatar_url, county')
+          .select('id, username, display_name, avatar_url, county, is_verified')
           .in('id', ids),
         supabase.from('follows').select('following_id').eq('follower_id', user.id),
       ]);
 
       const myFollowingSet = new Set((myFollowingRows ?? []).map((r) => String(r.following_id)));
-      setListPeople(
-        ((profilesData ?? []) as PersonSummary[]).map((p) => ({
-          ...p,
-          i_follow: myFollowingSet.has(p.id),
-        }))
-      );
+      const nextMap: Record<string, FollowRelationStatus> = {};
+      const mapped = ((profilesData ?? []) as PersonSummary[]).map((p) => {
+        const following = myFollowingSet.has(p.id);
+        nextMap[p.id] = following ? 'following' : 'none';
+        return { ...p, i_follow: following };
+      });
+      setListFollowStatus(nextMap);
+      setListPeople(mapped);
     } catch {
       showToast('Could not load list right now.', 'error');
     } finally {
@@ -333,37 +569,47 @@ export function Profile() {
 
   const handleToggleFollowInList = async (person: PersonSummary) => {
     if (!user || person.id === user.id || !isSupabaseConfigured) return;
-    const nextFollow = !person.i_follow;
-
-    setListPeople((prev) =>
-      prev.map((p) => (p.id === person.id ? { ...p, i_follow: nextFollow } : p))
-    );
+    const prevStatus: FollowRelationStatus =
+      listFollowStatus[person.id] ?? (person.i_follow ? 'following' : 'none');
 
     try {
-      if (nextFollow) {
-        const { error: insErr } = await supabase
-          .from('follows')
-          .insert({ follower_id: user.id, following_id: person.id });
-        if (insErr) throw insErr;
+      if (prevStatus === 'requested') {
+        setListFollowStatus((prev) => ({ ...prev, [person.id]: 'none' }));
+        await cancelFollowRequestRpc(person.id);
+      } else if (prevStatus === 'following') {
+        setListFollowStatus((prev) => ({ ...prev, [person.id]: 'none' }));
+        setListPeople((prev) =>
+          prev.map((p) => (p.id === person.id ? { ...p, i_follow: false } : p))
+        );
+        await unfollowUser(user.id, person.id);
+        if (isOwnProfile && listSheetType === 'following' && stats) {
+          setStats({
+            ...stats,
+            following_count: Math.max(0, stats.following_count - 1),
+          });
+        }
       } else {
-        const { error: delErr } = await supabase
-          .from('follows')
-          .delete()
-          .eq('follower_id', user.id)
-          .eq('following_id', person.id);
-        if (delErr) throw delErr;
+        setListFollowStatus((prev) => ({ ...prev, [person.id]: 'following' }));
+        const nextStatus = await followUserRpc(person.id);
+        setListFollowStatus((prev) => ({ ...prev, [person.id]: nextStatus }));
+        setListPeople((prev) =>
+          prev.map((p) => (p.id === person.id ? { ...p, i_follow: nextStatus === 'following' } : p))
+        );
+        if (nextStatus === 'following' && isOwnProfile && listSheetType === 'following' && stats) {
+          setStats({
+            ...stats,
+            following_count: stats.following_count + 1,
+          });
+        }
       }
-      if (isOwnProfile && listSheetType === 'following' && stats) {
-        setStats({
-          ...stats,
-          following_count: Math.max(0, stats.following_count + (nextFollow ? 1 : -1)),
-        });
-      }
-    } catch {
+    } catch (err) {
+      setListFollowStatus((prev) => ({ ...prev, [person.id]: prevStatus }));
       setListPeople((prev) =>
-        prev.map((p) => (p.id === person.id ? { ...p, i_follow: person.i_follow } : p))
+        prev.map((p) =>
+          p.id === person.id ? { ...p, i_follow: prevStatus === 'following' } : p
+        )
       );
-      showToast('Could not update follow status.', 'error');
+      showToast(getFriendlyFollowError(err), 'error');
     }
   };
 
@@ -499,12 +745,12 @@ export function Profile() {
 
   const handlePostToggleLike = async (postId: string) => {
     if (!user || !isSupabaseConfigured) return;
-    const target = posts.find((p) => p.id === postId);
+    const target = activeGridPosts.find((p) => p.id === postId);
     if (!target) return;
 
     const nextLiked = !target.liked_by_me;
-    setPosts((prev) =>
-      prev.map((p) =>
+    const applyPatch = (list: FeedPost[]) =>
+      list.map((p) =>
         p.id === postId
           ? {
               ...p,
@@ -512,8 +758,11 @@ export function Profile() {
               likes_count: Math.max(0, p.likes_count + (nextLiked ? 1 : -1)),
             }
           : p
-      )
-    );
+      );
+
+    setPosts(applyPatch);
+    setTaggedPosts(applyPatch);
+    setSavedPosts(applyPatch);
 
     try {
       if (nextLiked) {
@@ -530,21 +779,51 @@ export function Profile() {
         if (uErr) throw uErr;
       }
     } catch {
-      setPosts((prev) =>
-        prev.map((p) =>
-          p.id === postId
-            ? { ...p, liked_by_me: target.liked_by_me, likes_count: target.likes_count }
-            : p
-        )
-      );
       showToast('Could not update like right now.', 'error');
     }
+  };
+
+  const handlePostToggleSave = async (postId: string) => {
+    if (!user || !isSupabaseConfigured) return;
+    const target = activeGridPosts.find((p) => p.id === postId);
+    if (!target) return;
+
+    const nextSaved = !target.saved_by_me;
+    const applyPatch = (list: FeedPost[]) =>
+      list.map((p) => (p.id === postId ? { ...p, saved_by_me: nextSaved } : p));
+
+    setPosts(applyPatch);
+    setTaggedPosts(applyPatch);
+    if (!nextSaved) {
+      setSavedPosts((prev) => prev.filter((p) => p.id !== postId));
+    }
+
+    try {
+      if (nextSaved) {
+        await supabase.from('saved_posts').insert({ user_id: user.id, post_id: postId });
+        showToast('Saved to bookmarks 🔖', 'success');
+      } else {
+        await supabase.from('saved_posts').delete().eq('user_id', user.id).eq('post_id', postId);
+        showToast('Removed from saved', 'info');
+      }
+    } catch {
+      showToast('Could not update saved state.', 'error');
+    }
+  };
+
+  const handlePostUpdated = (postId: string, patch: Partial<FeedPost>) => {
+    const applyPatch = (list: FeedPost[]) =>
+      list.map((p) => (p.id === postId ? { ...p, ...patch } : p));
+    setPosts(applyPatch);
+    setTaggedPosts(applyPatch);
+    setSavedPosts(applyPatch);
   };
 
   const handleDeletePost = async (postId: string) => {
     if (!user || !isSupabaseConfigured) return;
     const prevPosts = posts;
     setPosts((prev) => prev.filter((p) => p.id !== postId));
+    setSavedPosts((prev) => prev.filter((p) => p.id !== postId));
     if (stats) {
       setStats({ ...stats, posts_count: Math.max(0, stats.posts_count - 1) });
     }
@@ -581,34 +860,88 @@ export function Profile() {
                 <ArrowLeft size={20} />
               </button>
             )}
-            <h1 className="font-display text-base font-bold truncate">
-              {profile ? `@${profile.username}` : 'Profile'}
+            <h1 className="flex items-center gap-1 font-display text-base font-bold truncate">
+              <span className="truncate">{profile ? `@${profile.username}` : 'Profile'}</span>
+              {profile?.is_verified && <VerifiedBadge size={15} />}
             </h1>
           </div>
 
           <div className="flex items-center gap-1">
+            {profile && (
+              <button
+                type="button"
+                onClick={() => setShareProfileOpen(true)}
+                aria-label="Share profile"
+                className="flex h-11 w-11 items-center justify-center rounded-full text-[#525266] dark:text-[#B4B4C7] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+              >
+                <QrCode size={19} />
+              </button>
+            )}
+
             {isOwnProfile ? (
-              <>
+              <div className="flex items-center gap-0.5 relative">
                 <button
                   type="button"
-                  onClick={toggleTheme}
-                  aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                  onClick={() => navigate('/settings')}
+                  aria-label="Settings"
                   className="flex h-11 w-11 items-center justify-center rounded-full text-[#525266] dark:text-[#B4B4C7] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
                 >
-                  {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+                  <SettingsIcon size={20} />
                 </button>
                 <button
                   type="button"
-                  onClick={async () => {
-                    await signOut();
-                    navigate('/', { replace: true });
-                  }}
-                  aria-label="Log out"
+                  onClick={() => setOwnMenuOpen((p) => !p)}
+                  aria-label="Profile menu"
                   className="flex h-11 w-11 items-center justify-center rounded-full text-[#525266] dark:text-[#B4B4C7] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
                 >
-                  <LogOut size={18} />
+                  <Menu size={20} />
                 </button>
-              </>
+
+                {ownMenuOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-20"
+                      onClick={() => setOwnMenuOpen(false)}
+                      aria-hidden="true"
+                    />
+                    <div className="absolute right-0 top-11 z-30 w-52 overflow-hidden rounded-2xl border border-black/10 dark:border-white/12 bg-white dark:bg-[#15151F] shadow-xl py-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOwnMenuOpen(false);
+                          navigate('/story-archive');
+                        }}
+                        className="flex min-h-[44px] w-full items-center gap-2.5 px-4 text-sm font-semibold hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
+                      >
+                        <Archive size={16} className="text-[#EC4899]" />
+                        <span>Story archive</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOwnMenuOpen(false);
+                          setCloseFriendsOpen(true);
+                        }}
+                        className="flex min-h-[44px] w-full items-center gap-2.5 px-4 text-sm font-semibold hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
+                      >
+                        <Star size={16} className="text-[#10B981] fill-[#10B981]" />
+                        <span>Close Friends</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOwnMenuOpen(false);
+                          setActiveTab('saved');
+                        }}
+                        className="flex min-h-[44px] w-full items-center gap-2.5 px-4 text-sm font-semibold hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
+                      >
+                        <Bookmark size={16} className="text-[#F59E0B]" />
+                        <span>Saved posts</span>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
             ) : profile ? (
               <div className="relative">
                 <button
@@ -683,10 +1016,22 @@ export function Profile() {
             {/* Profile Header */}
             <section className="px-5 pt-5 space-y-4">
               <div className="flex flex-col items-center text-center space-y-3">
-                <Avatar src={profile.avatar_url} name={profile.display_name} size="xl" ring />
+                <ProfileAvatarWithRing
+                  userId={profile.id}
+                  src={profile.avatar_url}
+                  name={profile.display_name}
+                  fallbackRingStyle={profile.ring_style}
+                />
 
                 <div className="space-y-1">
-                  <h2 className="font-display text-xl font-bold">{profile.display_name}</h2>
+                  <h2 className="flex items-center justify-center gap-1.5 font-display text-xl font-bold">
+                    <span>{profile.display_name}</span>
+                    {profile.is_verified && <VerifiedBadge size={17} />}
+                  </h2>
+                  <ProfileTitleDisplay
+                    userId={profile.id}
+                    fallbackTitle={profile.custom_title}
+                  />
                   <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs text-[#525266] dark:text-[#9898B0]">
                     <span>@{profile.username}</span>
                     {profile.county && (
@@ -722,7 +1067,7 @@ export function Profile() {
 
                 {profile.bio && (
                   <p className="max-w-sm text-sm leading-relaxed text-[#111118] dark:text-[#E8E8F2]">
-                    {profile.bio}
+                    <RichText text={profile.bio} allowLinks />
                   </p>
                 )}
               </div>
@@ -775,7 +1120,13 @@ export function Profile() {
                   className="border-x border-black/6 dark:border-white/8 px-2 cursor-pointer hover:opacity-80"
                 >
                   <p className="font-display text-lg font-bold tabular-nums">
-                    {stats?.followers_count ?? 0}
+                    {(
+                      (stats?.followers_count ?? 0) +
+                      (profile.username?.toLowerCase() === 'theophilux' ||
+                      (isOwnProfile && isOwner)
+                        ? getAdminStartupFollowerBoost()
+                        : 0)
+                    ).toLocaleString()}
                   </p>
                   <p className="text-xs text-[#76768C] dark:text-[#9898B0]">Followers</p>
                 </button>
@@ -795,9 +1146,18 @@ export function Profile() {
               {/* Primary Action Buttons */}
               {isOwnProfile ? (
                 <div className="space-y-2.5">
-                  <div className="flex gap-2.5">
+                  <div className="grid grid-cols-2 gap-2.5">
                     <GradientButton variant="secondary" onClick={handleOpenEdit}>
                       Edit profile
+                    </GradientButton>
+                    <GradientButton
+                      variant="secondary"
+                      onClick={() => setShareProfileOpen(true)}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Share2 size={15} />
+                        <span>Share profile</span>
+                      </span>
                     </GradientButton>
                   </div>
 
@@ -855,13 +1215,29 @@ export function Profile() {
                 <div className="space-y-2.5">
                   <div className="grid grid-cols-2 gap-2.5">
                     <GradientButton
-                      variant={stats?.i_follow ? 'secondary' : 'primary'}
+                      variant={
+                        relStatus.status === 'following' || relStatus.status === 'requested'
+                          ? 'secondary'
+                          : 'primary'
+                      }
                       onClick={handleToggleFollow}
                       loading={followBusy}
                     >
                       <span className="inline-flex items-center gap-1.5">
-                        {stats?.i_follow ? <UserCheck size={16} /> : <UserPlus size={16} />}
-                        <span>{stats?.i_follow ? 'Following' : 'Follow'}</span>
+                        {relStatus.status === 'following' ? (
+                          <UserCheck size={16} />
+                        ) : relStatus.status === 'requested' ? (
+                          <Clock size={16} />
+                        ) : (
+                          <UserPlus size={16} />
+                        )}
+                        <span>
+                          {relStatus.status === 'following'
+                            ? 'Following'
+                            : relStatus.status === 'requested'
+                            ? 'Requested'
+                            : 'Follow'}
+                        </span>
                       </span>
                     </GradientButton>
 
@@ -892,19 +1268,106 @@ export function Profile() {
               )}
             </section>
 
-            {/* Posts 3-column grid */}
-            <section className="border-t border-black/6 dark:border-white/8 pt-3">
-              <div className="flex items-center justify-center gap-1.5 pb-3 text-xs font-semibold uppercase tracking-wider text-[#76768C] dark:text-[#9898B0]">
-                <Grid3X3 size={14} />
-                <span>Posts</span>
+            {!isOwnProfile && relStatus.is_private && !relStatus.can_view ? (
+              <section className="mx-5 rounded-3xl border border-black/8 dark:border-white/10 bg-white dark:bg-[#15151F] p-6 text-center space-y-3">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#7C3AED]/15 text-[#EC4899]">
+                  <Lock size={22} />
+                </div>
+                <p className="font-display text-sm font-bold text-[#111118] dark:text-white">
+                  This account is private 🔒
+                </p>
+                <p className="text-xs leading-relaxed text-[#525266] dark:text-[#9898B0]">
+                  Follow to see their posts.
+                </p>
+                <div className="flex justify-center pt-1">
+                  <GradientButton
+                    fullWidth={false}
+                    variant={relStatus.status === 'requested' ? 'secondary' : 'primary'}
+                    loading={followBusy}
+                    onClick={handleToggleFollow}
+                  >
+                    {relStatus.status === 'requested' ? 'Requested' : 'Follow'}
+                  </GradientButton>
+                </div>
+              </section>
+            ) : (
+              <>
+                <div id="profile-highlights" className="scroll-mt-16">
+                  <HighlightsRow
+                    profileUserId={profile.id}
+                    profileUsername={profile.username}
+                    profileDisplayName={profile.display_name}
+                    profileAvatarUrl={profile.avatar_url}
+                    profileVerified={profile.is_verified}
+                    isOwnProfile={isOwnProfile}
+                  />
+                </div>
+
+                {/* Profile Tabs: Posts | Reels | Tagged | Saved (own only) */}
+                <section className="border-t border-black/6 dark:border-white/8">
+              <div
+                role="tablist"
+                aria-label="Profile content tabs"
+                className={`grid ${isOwnProfile ? 'grid-cols-4' : 'grid-cols-3'}`}
+              >
+                {(
+                  [
+                    { id: 'posts', label: 'Posts', Icon: Grid3X3 },
+                    { id: 'reels', label: 'Reels', Icon: Film },
+                    { id: 'tagged', label: 'Tagged', Icon: Tag },
+                    ...(isOwnProfile
+                      ? [{ id: 'saved' as const, label: 'Saved', Icon: Bookmark }]
+                      : []),
+                  ] as const
+                ).map(({ id, label, Icon }) => {
+                  const active = activeTab === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setActiveTab(id)}
+                      className={`relative flex min-h-[48px] items-center justify-center gap-1.5 text-xs font-bold transition-colors cursor-pointer ${
+                        active
+                          ? 'text-[#111118] dark:text-white'
+                          : 'text-[#76768C] dark:text-[#9898B0]'
+                      }`}
+                    >
+                      <Icon size={16} />
+                      <span className="hidden xs:inline">{label}</span>
+                      {active && (
+                        <span className="absolute bottom-0 left-3 right-3 h-[2.5px] rounded-full bg-brand-gradient" />
+                      )}
+                    </button>
+                  );
+                })}
               </div>
 
-              {posts.length === 0 ? (
-                <div className="mx-5 rounded-2xl border border-black/8 dark:border-white/10 bg-white dark:bg-[#15151F] p-8 text-center space-y-3">
+              {/* 3-Column Grid */}
+              {tabLoading ? (
+                <div className="grid grid-cols-3 gap-0.5 pt-0.5">
+                  {Array.from({ length: 6 }).map((_, i) => (
+                    <div
+                      key={i}
+                      className="aspect-square animate-pulse bg-black/8 dark:bg-white/8"
+                    />
+                  ))}
+                </div>
+              ) : activeGridPosts.length === 0 ? (
+                <div className="mx-5 mt-4 rounded-2xl border border-black/8 dark:border-white/10 bg-white dark:bg-[#15151F] p-8 text-center space-y-3">
                   <p className="text-sm font-semibold">
-                    {isOwnProfile ? 'Share your first post 📸' : 'No posts yet'}
+                    {activeTab === 'reels'
+                      ? 'No reels shared yet'
+                      : activeTab === 'tagged'
+                      ? 'No tagged posts yet'
+                      : activeTab === 'saved'
+                      ? 'Nothing saved yet 🔖'
+                      : isOwnProfile
+                      ? 'Share your first post 📸'
+                      : 'No posts yet'}
                   </p>
-                  {isOwnProfile && (
+                  {isOwnProfile && activeTab === 'posts' && (
                     <div className="flex justify-center">
                       <GradientButton fullWidth={false} onClick={() => navigate('/add')}>
                         Create post
@@ -913,30 +1376,113 @@ export function Profile() {
                   )}
                 </div>
               ) : (
-                <div className="grid grid-cols-3 gap-0.5 px-0.5">
-                  {posts.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => setViewerPostId(p.id)}
-                      className="relative aspect-square overflow-hidden bg-[#15151F] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EC4899]"
-                    >
-                      <img
-                        src={p.media_url}
-                        alt={p.caption || 'Post thumbnail'}
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-cover transition-transform duration-200 hover:scale-105"
-                      />
-                    </button>
-                  ))}
+                <div className="grid grid-cols-3 gap-0.5 px-0.5 pt-0.5">
+                  {activeGridPosts.map((p) => {
+                    const isMulti = Array.isArray(p.media) && p.media.length > 1;
+                    const isVid =
+                      p.is_reel ||
+                      (Array.isArray(p.media) && p.media[0]?.kind === 'video') ||
+                      p.media_url.includes('video');
+
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => setViewerPostId(p.id)}
+                        className="relative aspect-square overflow-hidden bg-[#15151F] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EC4899]"
+                      >
+                        <img
+                          src={p.media_url}
+                          alt={p.caption || 'Post thumbnail'}
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                          className="h-full w-full object-cover transition-transform duration-200 hover:scale-105"
+                        />
+
+                        {p.pinned && activeTab === 'posts' && (
+                          <span className="absolute left-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-black/60 text-[#EC4899] backdrop-blur-sm">
+                            <Pin size={12} />
+                          </span>
+                        )}
+
+                        {(isMulti || isVid) && (
+                          <span className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-sm">
+                            {isVid ? (
+                              <Play size={12} className="fill-white ml-0.5" />
+                            ) : (
+                              <Layers size={12} />
+                            )}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
-            </section>
+                </section>
+              </>
+            )}
           </main>
         )}
       </div>
 
       <BottomNav />
+
+      {/* Share Profile & QR Modal */}
+      {shareProfileOpen && profile && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Share profile"
+          onClick={() => setShareProfileOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-[360px] rounded-3xl border border-black/10 dark:border-white/12 bg-white dark:bg-[#15151F] p-6 text-center space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-base font-bold">Share profile</h2>
+              <button
+                type="button"
+                onClick={() => setShareProfileOpen(false)}
+                className="flex h-9 w-9 items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="mx-auto inline-flex flex-col items-center rounded-2xl bg-white p-4 shadow-md border border-black/8">
+              {qrDataUrl ? (
+                <img src={qrDataUrl} alt={`QR code for @${profile.username}`} className="h-44 w-44" />
+              ) : (
+                <div className="h-44 w-44 animate-pulse rounded-xl bg-black/10" />
+              )}
+              <p className="mt-2 font-display text-sm font-extrabold text-[#111118]">
+                @{profile.username}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(profileShareUrl);
+                  setCopiedProfileLink(true);
+                  showToast('Profile link copied! 🔗', 'success');
+                  window.setTimeout(() => setCopiedProfileLink(false), 2000);
+                } catch {
+                  showToast('Could not copy link.', 'error');
+                }
+              }}
+              className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-full bg-brand-gradient px-5 text-sm font-bold text-white shadow-brand-glow cursor-pointer"
+            >
+              {copiedProfileLink ? <Check size={16} /> : <Copy size={16} />}
+              <span>{copiedProfileLink ? 'Link copied!' : 'Copy profile link'}</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Scrollable Post Viewer Overlay */}
       {viewerPostId && (
@@ -963,7 +1509,7 @@ export function Profile() {
             </header>
 
             <div className="flex-1 overflow-y-auto pb-8">
-              {posts.map((p) => (
+              {activeGridPosts.map((p) => (
                 <div
                   key={p.id}
                   ref={(el) => {
@@ -973,7 +1519,9 @@ export function Profile() {
                   <PostCard
                     post={p}
                     onToggleLike={handlePostToggleLike}
+                    onToggleSave={handlePostToggleSave}
                     onOpenComments={setActiveCommentsPost}
+                    onPostUpdated={handlePostUpdated}
                     onDeletePost={handleDeletePost}
                     onUserBlocked={() => {
                       setViewerPostId(null);
@@ -992,15 +1540,17 @@ export function Profile() {
           <CommentsSheet
             post={activeCommentsPost}
             onClose={() => setActiveCommentsPost(null)}
-            onCommentCountChange={(postId, delta) =>
-              setPosts((prev) =>
-                prev.map((p) =>
+            onCommentCountChange={(postId, delta) => {
+              const update = (list: FeedPost[]) =>
+                list.map((p) =>
                   p.id === postId
                     ? { ...p, comments_count: Math.max(0, p.comments_count + delta) }
                     : p
-                )
-              )
-            }
+                );
+              setPosts(update);
+              setTaggedPosts(update);
+              setSavedPosts(update);
+            }}
           />
         )}
       </AnimatePresence>
@@ -1062,26 +1612,37 @@ export function Profile() {
                         size="md"
                       />
                       <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-bold">{person.display_name}</p>
+                        <p className="flex items-center gap-1 truncate text-sm font-bold">
+                          <span className="truncate">{person.display_name}</span>
+                          {person.is_verified && <VerifiedBadge size={12} />}
+                        </p>
                         <p className="truncate text-xs text-[#76768C] dark:text-[#9898B0]">
                           @{person.username}
                         </p>
                       </div>
                     </button>
 
-                    {user && person.id !== user.id && (
-                      <button
-                        type="button"
-                        onClick={() => handleToggleFollowInList(person)}
-                        className={`min-h-[38px] shrink-0 rounded-full px-4 text-xs font-semibold cursor-pointer ${
-                          person.i_follow
-                            ? 'border border-black/12 dark:border-white/15'
-                            : 'bg-brand-gradient text-white shadow-brand-glow'
-                        }`}
-                      >
-                        {person.i_follow ? 'Following' : 'Follow'}
-                      </button>
-                    )}
+                    {user && person.id !== user.id && (() => {
+                      const st: FollowRelationStatus =
+                        listFollowStatus[person.id] ?? (person.i_follow ? 'following' : 'none');
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => handleToggleFollowInList(person)}
+                          className={`min-h-[38px] shrink-0 rounded-full px-4 text-xs font-semibold cursor-pointer ${
+                            st === 'following' || st === 'requested'
+                              ? 'border border-black/12 dark:border-white/15'
+                              : 'bg-brand-gradient text-white shadow-brand-glow'
+                          }`}
+                        >
+                          {st === 'following'
+                            ? 'Following'
+                            : st === 'requested'
+                            ? 'Requested'
+                            : 'Follow'}
+                        </button>
+                      );
+                    })()}
                   </div>
                 ))
               )}
@@ -1230,6 +1791,49 @@ export function Profile() {
           </div>
         </div>
       )}
+      <CloseFriendsManager
+        open={closeFriendsOpen}
+        onClose={() => setCloseFriendsOpen(false)}
+      />
     </MobileShell>
+  );
+}
+
+function ProfileAvatarWithRing({
+  userId,
+  src,
+  name,
+  fallbackRingStyle,
+}: {
+  userId: string;
+  src?: string | null;
+  name: string;
+  fallbackRingStyle?: Profile['ring_style'];
+}) {
+  const style = useProfileStyle(userId, { ring_style: fallbackRingStyle });
+  return (
+    <AvatarRing
+      src={src}
+      name={name}
+      size="xl"
+      ringStyle={style.ring_style}
+      fallbackBrandRing
+    />
+  );
+}
+
+function ProfileTitleDisplay({
+  userId,
+  fallbackTitle,
+}: {
+  userId: string;
+  fallbackTitle?: string | null;
+}) {
+  const style = useProfileStyle(userId, { custom_title: fallbackTitle });
+  if (!style.custom_title) return null;
+  return (
+    <div className="flex justify-center pt-0.5">
+      <TitleChip title={style.custom_title} />
+    </div>
   );
 }

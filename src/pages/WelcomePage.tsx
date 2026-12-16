@@ -1,19 +1,33 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { Moon, Sun } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { GradientButton } from '../components/GradientButton';
 import { Logo } from '../components/Logo';
 import { MobileShell } from '../components/MobileShell';
 import { useTheme } from '../hooks/useTheme';
+import { savePendingReferral } from '../lib/config';
 
 export function WelcomePage() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { theme, toggleTheme } = useTheme();
   const [showSplash, setShowSplash] = useState(() => {
     if (typeof window === 'undefined') return true;
     return window.sessionStorage.getItem('tc_splash_seen') !== '1';
   });
+
+  const refParam =
+    searchParams.get('ref') ||
+    (typeof window !== 'undefined'
+      ? new URLSearchParams(window.location.search).get('ref')
+      : null);
+
+  useEffect(() => {
+    if (refParam) {
+      savePendingReferral(refParam);
+    }
+  }, [refParam]);
 
   useEffect(() => {
     if (!showSplash) return;

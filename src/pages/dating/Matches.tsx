@@ -1,10 +1,15 @@
 import { MessageCircle, RefreshCw, Search } from 'lucide-react';
+import { AnimatePresence } from 'motion/react';
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Avatar } from '../../components/Avatar';
 import { GradientButton } from '../../components/GradientButton';
+import { LikesYouBanner } from '../../components/LikesYouBanner';
+import { MatchModal } from '../../components/MatchModal';
+import { useAuth } from '../../hooks/useAuth';
 import { useDatingMatches } from '../../hooks/useDating';
 import { formatTimeAgo } from '../../lib/timeUtils';
+import type { DatingCandidate } from '../../lib/types';
 
 interface MatchesProps {
   onGoDiscover: () => void;
@@ -12,8 +17,13 @@ interface MatchesProps {
 
 export function Matches({ onGoDiscover }: MatchesProps) {
   const navigate = useNavigate();
+  const { profile } = useAuth();
   const { matches, loading, error, refresh } = useDatingMatches(true);
   const [searchText, setSearchText] = useState('');
+  const [matchState, setMatchState] = useState<{
+    candidate: DatingCandidate;
+    convo: string | null;
+  } | null>(null);
 
   const newMatches = useMemo(() => {
     const cutoff = Date.now() - 24 * 60 * 60 * 1000;
@@ -33,6 +43,14 @@ export function Matches({ onGoDiscover }: MatchesProps) {
 
   return (
     <div className="flex flex-1 flex-col px-4 pt-3 pb-6 space-y-4">
+      <LikesYouBanner
+        onMatched={(candidate, convo) => {
+          void refresh();
+          setMatchState({ candidate, convo });
+        }}
+        onListUpdated={() => void refresh()}
+      />
+
       {/* Search box */}
       <div className="flex items-center rounded-full border border-black/10 dark:border-white/10 bg-white dark:bg-[#15151F] px-3.5 focus-within:border-[#EC4899]">
         <Search size={15} className="shrink-0 text-[#76768C]" />
@@ -161,6 +179,21 @@ export function Matches({ onGoDiscover }: MatchesProps) {
           </section>
         </>
       )}
+      <AnimatePresence>
+        {matchState && (
+          <MatchModal
+            myAvatarUrl={profile?.avatar_url}
+            myName={profile?.display_name || 'You'}
+            matchedCandidate={matchState.candidate}
+            onSendMessage={() => {
+              const convoId = matchState.convo;
+              setMatchState(null);
+              if (convoId) navigate(`/chats/${convoId}`);
+            }}
+            onKeepSwiping={() => setMatchState(null)}
+          />
+        )}
+      </AnimatePresence>
     </div>
   );
 }
