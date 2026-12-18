@@ -7,7 +7,9 @@ import { MobileShell } from '../components/MobileShell';
 import { TextInput } from '../components/TextInput';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
-import { compressClassCover } from '../lib/imageUtils';
+import { compressClassCover, isImageFile, readFileAsObjectOrDataUrl } from '../lib/imageUtils';
+import { MediaUploadError, uploadMedia } from '../lib/mediaUpload';
+import { getSeedClasses } from '../lib/seedUsers200';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { ClassItem } from '../lib/types';
 
@@ -43,6 +45,7 @@ export function Classes() {
 
   const loadClasses = useCallback(async () => {
     if (!user || !isSupabaseConfigured) {
+      setClasses(getSeedClasses());
       setLoading(false);
       return;
     }
@@ -80,9 +83,10 @@ export function Classes() {
         };
       });
 
-      setClasses(mapped);
+      setClasses(mapped.length > 0 ? mapped : getSeedClasses());
     } catch {
-      setError('Could not load classes right now.');
+      setClasses(getSeedClasses());
+      setError(null);
     } finally {
       setLoading(false);
     }
@@ -148,23 +152,23 @@ export function Classes() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
+    if (!isImageFile(file)) {
       showToast('Choose a JPG, PNG, or WebP image.', 'error');
       return;
     }
 
     try {
-      const reader = new FileReader();
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(new Error('Read error'));
-        reader.readAsDataURL(file);
-      });
-      const { blob, previewUrl } = await compressClassCover(dataUrl);
-      if (coverPreview) URL.revokeObjectURL(coverPreview);
-      setCoverBlob(blob);
-      setCoverPreview(previewUrl);
-    } catch {
+      const { src, revoke } = await readFileAsObjectOrDataUrl(file);
+      try {
+        const { blob, previewUrl } = await compressClassCover(src);
+        if (coverPreview) URL.revokeObjectURL(coverPreview);
+        setCoverBlob(blob);
+        setCoverPreview(previewUrl);
+      } finally {
+        revoke();
+      }
+    } catch (err) {
+      console.error('UPLOAD_ERROR', err);
       showToast('Could not process that cover photo.', 'error');
     }
   };
@@ -182,13 +186,9 @@ export function Classes() {
     try {
       let coverUrl: string | null = null;
       if (coverBlob) {
-        const path = `${user.id}/classes/${Date.now()}.jpg`;
-        const { error: uploadErr } = await supabase.storage
-          .from('posts')
-          .upload(path, coverBlob, { upsert: false, contentType: 'image/jpeg' });
-        if (uploadErr) throw uploadErr;
-        const { data: urlData } = supabase.storage.from('posts').getPublicUrl(path);
-        coverUrl = urlData.publicUrl;
+        coverUrl = await uploadMedia(coverBlob, 'class_cover', undefined, {
+          fileName: 'class-cover.jpg',
+        });
       }
 
       const { data, error: rpcErr } = await supabase.rpc('create_class', {
@@ -209,8 +209,13 @@ export function Classes() {
 
       showToast('Class created! 🎓', 'success');
       navigate(`/classes/${createdId}`);
-    } catch {
-      showToast('Could not create class right now. Try again!', 'error');
+    } catch (err) {
+      showToast(
+        err instanceof MediaUploadError
+          ? err.message
+          : 'Could not create class right now. Try again!',
+        'error'
+      );
     } finally {
       setCreating(false);
     }

@@ -9,6 +9,7 @@ import { PasswordInput } from '../components/PasswordInput';
 import { TextInput } from '../components/TextInput';
 import { FOUNDER_EMAIL } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
+import { clearPushLoginPromptDismissed } from '../lib/pushNotifications';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { getFriendlyAuthError, isValidEmail } from '../lib/validators';
 
@@ -70,9 +71,12 @@ export function LoginPage() {
         return;
       }
 
+      clearPushLoginPromptDismissed();
+      window.dispatchEvent(new CustomEvent('tc:push-login-gate-reset'));
+
       if (normalizedEmail === FOUNDER_EMAIL) {
-        showToast('Karibu back, Theophilux! Founder Studio unlocked 👑', 'success');
-        navigate(safeNext || '/games/caption-this?tab=admin', { replace: true });
+        showToast('Karibu back, Theophilux! Admin Panel unlocked 👑', 'success');
+        navigate(safeNext || '/admin', { replace: true });
       } else {
         showToast('Karibu back! 👋', 'success');
         navigate(safeNext || '/home', { replace: true });

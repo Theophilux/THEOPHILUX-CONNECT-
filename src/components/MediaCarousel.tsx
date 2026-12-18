@@ -1,6 +1,7 @@
 import {
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
   Heart,
   ImageOff,
   Pause,
@@ -11,6 +12,12 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useDataSaver } from '../hooks/useDataSaver';
+import {
+  getGlobalMediaMuted,
+  setGlobalMediaMuted,
+  subscribeGlobalMediaMuted,
+} from '../lib/audioPreview';
+import { parseSocialEmbed } from '../lib/socialEmbeds';
 import type { PostMediaItem } from '../lib/types';
 
 interface MediaCarouselProps {
@@ -19,6 +26,11 @@ interface MediaCarouselProps {
   fallbackType?: 'image' | 'video';
   altText?: string;
   onDoubleTapLike?: () => void;
+  videoOriginalVolume?: number;
+  onVideoPlayStateChange?: (playing: boolean) => void;
+  onVideoLoopRestart?: () => void;
+  onMuteStateChange?: (muted: boolean) => void;
+  onUserDataSaverStart?: () => void;
 }
 
 function isLikelyVideoUrl(url: string): boolean {
@@ -33,19 +45,43 @@ function isLikelyVideoUrl(url: string): boolean {
 
 function VideoSlide({
   url,
+  posterUrl,
   isActive,
   onTapVideo,
+  videoOriginalVolume = 1,
+  onVideoPlayStateChange,
+  onVideoLoopRestart,
+  onMuteStateChange,
+  onUserDataSaverStart,
 }: {
   url: string;
+  posterUrl?: string;
   isActive: boolean;
   onTapVideo: () => void;
+  videoOriginalVolume?: number;
+  onVideoPlayStateChange?: (playing: boolean) => void;
+  onVideoLoopRestart?: () => void;
+  onMuteStateChange?: (muted: boolean) => void;
+  onUserDataSaverStart?: () => void;
 }) {
   const { dataSaver } = useDataSaver();
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const [muted, setMuted] = useState(true);
+  const prevTimeRef = useRef(0);
+  const [muted, setMuted] = useState(() => getGlobalMediaMuted());
   const [paused, setPaused] = useState(() => dataSaver);
   const [userStarted, setUserStarted] = useState(false);
   const [visibleEnough, setVisibleEnough] = useState(false);
+  const [videoFailed, setVideoFailed] = useState(false);
+
+  useEffect(() => {
+    setVideoFailed(false);
+  }, [url]);
+
+  useEffect(() => {
+    return subscribeGlobalMediaMuted((nextMuted) => {
+      setMuted(nextMuted);
+    });
+  }, []);
 
   useEffect(() => {
     if (dataSaver && !userStarted) {
@@ -71,27 +107,66 @@ function VideoSlide({
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
+    const clampedVol = Math.min(1, Math.max(0, videoOriginalVolume));
+    el.volume = clampedVol;
+    el.muted = muted;
+
     const allowAuto = !dataSaver || userStarted;
     if (isActive && visibleEnough && !paused && allowAuto) {
-      el.muted = muted;
-      Promise.resolve(el.play()).catch(() => {});
+      Promise.resolve(el.play())
+        .then(() => onVideoPlayStateChange?.(true))
+        .catch(() => {});
     } else {
       el.pause();
+      onVideoPlayStateChange?.(false);
     }
-  }, [isActive, visibleEnough, paused, muted, dataSaver, userStarted]);
+  }, [
+    isActive,
+    visibleEnough,
+    paused,
+    muted,
+    dataSaver,
+    userStarted,
+    videoOriginalVolume,
+    onVideoPlayStateChange,
+  ]);
 
   const handleTogglePlay = () => {
     const el = videoRef.current;
     if (!el) return;
-    setUserStarted(true);
+    if (!userStarted) {
+      setUserStarted(true);
+      onUserDataSaverStart?.();
+    }
     if (el.paused) {
       setPaused(false);
-      Promise.resolve(el.play()).catch(() => {});
+      el.volume = Math.min(1, Math.max(0, videoOriginalVolume));
+      el.muted = muted;
+      Promise.resolve(el.play())
+        .then(() => onVideoPlayStateChange?.(true))
+        .catch(() => {});
     } else {
       setPaused(true);
       el.pause();
+      onVideoPlayStateChange?.(false);
     }
   };
+
+  if (videoFailed) {
+    return (
+      <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[#15151F] text-[#76768C]">
+        <ImageOff size={28} />
+        <span className="text-xs">Video unavailable</span>
+        <button
+          type="button"
+          onClick={() => setVideoFailed(false)}
+          className="mt-1 rounded-full border border-white/15 px-3 py-1 text-[11px] font-semibold text-white/85 hover:bg-white/10 cursor-pointer"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -104,10 +179,22 @@ function VideoSlide({
       <video
         ref={videoRef}
         src={url}
-        preload={dataSaver ? 'metadata' : 'auto'}
+        poster={posterUrl}
+        preload="metadata"
         playsInline
         loop
         muted={muted}
+        onError={() => {
+          console.warn('MEDIA_LOAD_FAILED', url);
+          setVideoFailed(true);
+        }}
+        onTimeUpdate={(e) => {
+          const curr = e.currentTarget.currentTime;
+          if (prevTimeRef.current > 2 && curr < 0.5) {
+            onVideoLoopRestart?.();
+          }
+          prevTimeRef.current = curr;
+        }}
         className="h-full w-full object-cover"
       />
 
@@ -129,10 +216,12 @@ function VideoSlide({
         onClick={(e) => {
           e.stopPropagation();
           const next = !muted;
+          setGlobalMediaMuted(next);
           setMuted(next);
           if (videoRef.current) {
             videoRef.current.muted = next;
           }
+          onMuteStateChange?.(next);
         }}
         aria-label={muted ? 'Unmute video' : 'Mute video'}
         className="absolute right-3 bottom-3 z-10 flex h-9 w-9 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-md transition-transform active:scale-95 cursor-pointer"
@@ -153,6 +242,11 @@ export function MediaCarousel({
   fallbackType,
   altText = 'Post media',
   onDoubleTapLike,
+  videoOriginalVolume = 1,
+  onVideoPlayStateChange,
+  onVideoLoopRestart,
+  onMuteStateChange,
+  onUserDataSaverStart,
 }: MediaCarouselProps) {
   const slides = useMemo<PostMediaItem[]>(() => {
     if (Array.isArray(media) && media.length > 0) {
@@ -219,35 +313,74 @@ export function MediaCarousel({
         onScroll={handleScroll}
         className="no-scrollbar flex h-full w-full snap-x snap-mandatory overflow-x-auto"
       >
-        {slides.map((item, idx) => (
-          <div
-            key={`${item.url}-${idx}`}
-            onClick={item.kind === 'image' ? handleSlideTap : undefined}
-            className="relative h-full w-full shrink-0 snap-center cursor-pointer"
-          >
-            {item.kind === 'video' ? (
-              <VideoSlide
-                url={item.url}
-                isActive={idx === activeIndex}
-                onTapVideo={handleSlideTap}
-              />
-            ) : !brokenSlides[idx] ? (
-              <img
-                src={item.url}
-                alt={altText}
-                loading="lazy"
-                referrerPolicy="no-referrer"
-                onError={() => setBrokenSlides((prev) => ({ ...prev, [idx]: true }))}
-                className="h-full w-full object-cover"
-              />
-            ) : (
-              <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-[#76768C]">
-                <ImageOff size={28} />
-                <span className="text-xs">Image unavailable</span>
-              </div>
-            )}
-          </div>
-        ))}
+        {slides.map((item, idx) => {
+          const socialEmbed = parseSocialEmbed(item.url);
+          return (
+            <div
+              key={`${item.url}-${idx}`}
+              onClick={!socialEmbed && item.kind === 'image' ? handleSlideTap : undefined}
+              className="relative h-full w-full shrink-0 snap-center cursor-pointer"
+            >
+              {socialEmbed ? (
+                <div className="relative h-full w-full bg-black">
+                  <iframe
+                    src={socialEmbed.embedUrl}
+                    title={altText || `${socialEmbed.label} Video`}
+                    loading="lazy"
+                    allow="autoplay; encrypted-media; picture-in-picture"
+                    allowFullScreen
+                    sandbox="allow-scripts allow-same-origin allow-popups allow-presentation"
+                    referrerPolicy="strict-origin-when-cross-origin"
+                    className="h-full w-full border-0 bg-black"
+                  />
+                  <a
+                    href={socialEmbed.sourceUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute right-2.5 top-2.5 z-20 inline-flex items-center gap-1 rounded-full bg-black/70 px-2.5 py-1 text-[10.5px] font-bold text-white backdrop-blur-md hover:bg-black/90"
+                  >
+                    <ExternalLink size={11} />
+                    <span>{socialEmbed.label}</span>
+                  </a>
+                </div>
+              ) : item.kind === 'video' ? (
+                <VideoSlide
+                  url={item.url}
+                  posterUrl={
+                    fallbackUrl && !isLikelyVideoUrl(fallbackUrl) && fallbackUrl !== item.url
+                      ? fallbackUrl
+                      : undefined
+                  }
+                  isActive={idx === activeIndex}
+                  onTapVideo={handleSlideTap}
+                  videoOriginalVolume={videoOriginalVolume}
+                  onVideoPlayStateChange={onVideoPlayStateChange}
+                  onVideoLoopRestart={onVideoLoopRestart}
+                  onMuteStateChange={onMuteStateChange}
+                  onUserDataSaverStart={onUserDataSaverStart}
+                />
+              ) : !brokenSlides[idx] ? (
+                <img
+                  src={item.url}
+                  alt={altText}
+                  loading="lazy"
+                  referrerPolicy="no-referrer"
+                  onError={() => {
+                    console.warn('MEDIA_LOAD_FAILED', item.url);
+                    setBrokenSlides((prev) => ({ ...prev, [idx]: true }));
+                  }}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-[#76768C]">
+                  <ImageOff size={28} />
+                  <span className="text-xs">Image unavailable</span>
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
 
       {/* Desktop Left/Right Nav Arrows */}

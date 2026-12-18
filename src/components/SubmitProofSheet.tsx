@@ -1,7 +1,7 @@
 import { AlertCircle, Camera, Check, ImagePlus, Send, Trash2, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
-import { compressProofImage } from '../lib/imageUtils';
+import { compressProofImage, isImageFile, readFileAsObjectOrDataUrl } from '../lib/imageUtils';
 import type { AssignmentItem } from '../lib/types';
 import { GradientButton } from './GradientButton';
 
@@ -42,7 +42,7 @@ export function SubmitProofSheet({ assignment, onClose, onSubmit }: SubmitProofS
     e.target.value = '';
     if (!file) return;
 
-    if (!file.type.startsWith('image/')) {
+    if (!isImageFile(file)) {
       setError('Please pick a JPG, PNG, or WebP photo.');
       return;
     }
@@ -50,19 +50,18 @@ export function SubmitProofSheet({ assignment, onClose, onSubmit }: SubmitProofS
     setProcessingPhoto(true);
     setError(null);
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(new Error('Could not read photo.'));
-        reader.readAsDataURL(file);
-      });
-
-      const { blob, previewUrl } = await compressProofImage(dataUrl);
-      if (photoPreview) URL.revokeObjectURL(photoPreview);
-      setPhotoBlob(blob);
-      setPhotoPreview(previewUrl);
-      setPhotoKb(Math.max(1, Math.round(blob.size / 1024)));
-    } catch {
+      const { src, revoke } = await readFileAsObjectOrDataUrl(file);
+      try {
+        const { blob, previewUrl } = await compressProofImage(src);
+        if (photoPreview) URL.revokeObjectURL(photoPreview);
+        setPhotoBlob(blob);
+        setPhotoPreview(previewUrl);
+        setPhotoKb(Math.max(1, Math.round(blob.size / 1024)));
+      } finally {
+        revoke();
+      }
+    } catch (err) {
+      console.error('UPLOAD_ERROR', err);
       setError('Could not prepare that photo. Try another one.');
     } finally {
       setProcessingPhoto(false);

@@ -1,4 +1,13 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import type { ThemePreference } from '../lib/types';
 
 type ResolvedTheme = 'dark' | 'light';
@@ -28,6 +37,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   });
 
   const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(() => getSystemTheme());
+  const systemThemeRef = useRef(systemTheme);
+  systemThemeRef.current = systemTheme;
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -57,19 +68,24 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     window.localStorage.setItem(STORAGE_KEY, theme);
   }, [resolvedTheme, theme]);
 
-  const setThemeMode = (mode: ThemePreference) => {
-    setTheme(mode);
-  };
+  const setThemeMode = useCallback((mode: ThemePreference) => {
+    setTheme((prev) => (prev === mode ? prev : mode));
+  }, []);
 
-  const toggleTheme = () => {
+  const toggleTheme = useCallback(() => {
     setTheme((prev) => {
-      const current = prev === 'system' ? systemTheme : prev;
+      const current = prev === 'system' ? systemThemeRef.current : prev;
       return current === 'dark' ? 'light' : 'dark';
     });
-  };
+  }, []);
+
+  const contextValue = useMemo(
+    () => ({ theme, resolvedTheme, setThemeMode, toggleTheme }),
+    [theme, resolvedTheme, setThemeMode, toggleTheme]
+  );
 
   return (
-    <ThemeContext.Provider value={{ theme, resolvedTheme, setThemeMode, toggleTheme }}>
+    <ThemeContext.Provider value={contextValue}>
       {children}
     </ThemeContext.Provider>
   );

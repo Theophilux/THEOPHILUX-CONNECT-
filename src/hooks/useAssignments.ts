@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getCached, setCached, updateBadgeCounts } from '../lib/cache';
 import { getLevelInfo } from '../lib/levels';
+import { MediaUploadError, uploadMedia } from '../lib/mediaUpload';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { AssignmentItem, AssignmentStatus } from '../lib/types';
 import { useAuth } from './useAuth';
@@ -168,8 +169,12 @@ export function subscribeCelebrations(listener: (payload: CelebrationPayload) =>
 
 export function useAssignments(options?: { enableCelebrationWatcher?: boolean }) {
   const { user, profile, refreshProfile } = useAuth();
-  const cachedInit = user
-    ? getCached<AssignmentItem[]>(`assignments_${user.id}`, ASSIGNMENTS_CACHE_MAX_AGE)
+  const userId = user?.id ?? null;
+  const refreshProfileRef = useRef(refreshProfile);
+  refreshProfileRef.current = refreshProfile;
+
+  const cachedInit = userId
+    ? getCached<AssignmentItem[]>(`assignments_${userId}`, ASSIGNMENTS_CACHE_MAX_AGE)
     : null;
 
   const [assignments, setAssignments] = useState<AssignmentItem[]>(() => cachedInit ?? []);
@@ -183,26 +188,26 @@ export function useAssignments(options?: { enableCelebrationWatcher?: boolean })
 
   const emitCelebrationForAssignment = useCallback(
     async (item: AssignmentItem) => {
-      if (!user || typeof window === 'undefined') return;
-      const seen = getSeenApprovedSet(user.id) ?? new Set<string>();
+      if (!userId || typeof window === 'undefined') return;
+      const seen = getSeenApprovedSet(userId) ?? new Set<string>();
       if (seen.has(item.id)) return;
       seen.add(item.id);
-      saveSeenApprovedSet(user.id, seen);
+      saveSeenApprovedSet(userId, seen);
 
-      await refreshProfile();
+      await refreshProfileRef.current();
       let nextXp = profileXpRef.current;
       if (isSupabaseConfigured) {
         const { data: xpRow } = await supabase
           .from('profiles')
           .select('xp')
-          .eq('id', user.id)
+          .eq('id', userId)
           .maybeSingle();
         if (xpRow && xpRow.xp !== undefined && xpRow.xp !== null) {
           nextXp = Math.max(0, Number(xpRow.xp) || 0);
         }
       }
-      const prevXp = getLastKnownXp(user.id, Math.max(0, nextXp - (item.xp + 5)));
-      saveLastKnownXp(user.id, nextXp);
+      const prevXp = getLastKnownXp(userId, Math.max(0, nextXp - (item.xp + 5)));
+      saveLastKnownXp(userId, nextXp);
 
       const prevLv = getLevelInfo(prevXp);
       const nextLv = getLevelInfo(nextXp);
@@ -225,17 +230,17 @@ export function useAssignments(options?: { enableCelebrationWatcher?: boolean })
       window.dispatchEvent(new CustomEvent(CELEBRATION_EVENT, { detail: payload }));
       notifyXpRefresh();
     },
-    [refreshProfile, user]
+    [userId]
   );
 
   const checkNewApprovals = useCallback(
     (rows: AssignmentItem[], forceLatestUnseen = false) => {
-      if (!user || !options?.enableCelebrationWatcher) return;
+      if (!userId || !options?.enableCelebrationWatcher) return;
       const completedForMe = rows.filter(
-        (a) => a.to_user === user.id && a.status === 'completed'
+        (a) => a.to_user === userId && a.status === 'completed'
       );
 
-      const existingSeen = getSeenApprovedSet(user.id);
+      const existingSeen = getSeenApprovedSet(userId);
       if (existingSeen === null && !forceLatestUnseen) {
         // First time initializing storage: celebrate only if approved very recently (< 10 min)
         const now = Date.now();
@@ -249,8 +254,8 @@ export function useAssignments(options?: { enableCelebrationWatcher?: boolean })
             seeded.add(item.id);
           }
         }
-        saveSeenApprovedSet(user.id, seeded);
-        saveLastKnownXp(user.id, profileXpRef.current);
+        saveSeenApprovedSet(userId, seeded);
+        saveLastKnownXp(userId, profileXpRef.current);
         if (freshCandidate) {
           void emitCelebrationForAssignment(freshCandidate);
         }
@@ -265,16 +270,16 @@ export function useAssignments(options?: { enableCelebrationWatcher?: boolean })
         for (const extra of rest) {
           seenSet.add(extra.id);
         }
-        saveSeenApprovedSet(user.id, seenSet);
+        saveSeenApprovedSet(userId, seenSet);
         void emitCelebrationForAssignment(newest);
       }
     },
-    [emitCelebrationForAssignment, options?.enableCelebrationWatcher, user]
+    [emitCelebrationForAssignment, options?.enableCelebrationWatcher, userId]
   );
 
   const fetchAssignments = useCallback(
     async (forceCelebration = false) => {
-      if (!user || !isSupabaseConfigured) {
+      if (!userId || !isSupabaseConfigured) {
         setAssignments([]);
         setLoading(false);
         return [];
@@ -293,7 +298,7 @@ export function useAssignments(options?: { enableCelebrationWatcher?: boolean })
           normalizeAssignment
         );
         setAssignments(normalized);
-        setCached(`assignments_${user.id}`, normalized);
+        setCached(`assignments_${userId}`, normalized);
         setError(null);
         checkNewApprovals(normalized, forceCelebration);
         return normalized;
@@ -306,32 +311,32 @@ export function useAssignments(options?: { enableCelebrationWatcher?: boolean })
         setLoading(false);
       }
     },
-    [checkNewApprovals, user]
+    [checkNewApprovals, userId]
   );
 
   useEffect(() => {
-    if (!user) {
+    if (!userId) {
       setAssignments([]);
       setLoading(false);
       return;
     }
 
     const cached = getCached<AssignmentItem[]>(
-      `assignments_${user.id}`,
+      `assignments_${userId}`,
       ASSIGNMENTS_CACHE_MAX_AGE
     );
     if (cached) {
       setAssignments(cached);
       setLoading(false);
-    } else {
+    } else if (!hasDataRef.current) {
       setLoading(true);
     }
     void fetchAssignments(false);
-  }, [fetchAssignments, user]);
+  }, [fetchAssignments, userId]);
 
   // Listen for manual refreshes and realtime updates
   useEffect(() => {
-    if (!user || !isSupabaseConfigured) return;
+    if (!userId || !isSupabaseConfigured) return;
 
     const handleRefresh = () => {
       void fetchAssignments(false);
@@ -340,7 +345,7 @@ export function useAssignments(options?: { enableCelebrationWatcher?: boolean })
 
     const uniqueId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const channel = supabase
-      .channel(`assignments-rt-${user.id}-${uniqueId}`)
+      .channel(`assignments-rt-${userId}-${uniqueId}`)
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'challenge_assignments' },
@@ -354,7 +359,7 @@ export function useAssignments(options?: { enableCelebrationWatcher?: boolean })
           event: 'INSERT',
           schema: 'public',
           table: 'notifications',
-          filter: `user_id=eq.${user.id}`,
+          filter: `user_id=eq.${userId}`,
         },
         (payload) => {
           const row = payload.new as { type?: string } | null;
@@ -376,7 +381,7 @@ export function useAssignments(options?: { enableCelebrationWatcher?: boolean })
       window.removeEventListener(REFRESH_EVENT, handleRefresh);
       supabase.removeChannel(channel);
     };
-  }, [fetchAssignments, user]);
+  }, [fetchAssignments, userId]);
 
   const forMeAssignments = useMemo(() => {
     if (!user) return [];
@@ -462,18 +467,16 @@ export function useAssignments(options?: { enableCelebrationWatcher?: boolean })
 
       let photoUrl: string | null = null;
       if (params.photoBlob) {
-        const filePath = `${user.id}/proofs/${Date.now()}.jpg`;
-        const { error: upErr } = await supabase.storage
-          .from('posts')
-          .upload(filePath, params.photoBlob, {
-            upsert: false,
-            contentType: 'image/jpeg',
+        try {
+          photoUrl = await uploadMedia(params.photoBlob, 'proof', undefined, {
+            fileName: 'proof.jpg',
           });
-        if (upErr) {
+        } catch (err) {
+          if (err instanceof MediaUploadError) {
+            throw new Error(err.message);
+          }
           throw new Error('Could not upload your photo proof. Please try again.');
         }
-        const { data: pubData } = supabase.storage.from('posts').getPublicUrl(filePath);
-        photoUrl = pubData.publicUrl;
       }
 
       const { error: rpcErr } = await supabase.rpc('submit_assignment', {

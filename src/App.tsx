@@ -8,6 +8,7 @@ import { DailyRewardHost } from './components/DailyRewardModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { InstallPrompt } from './components/InstallPrompt';
 import { MobileShell } from './components/MobileShell';
+import { NotificationGateModal } from './components/NotificationGateModal';
 import { OfflineBanner } from './components/OfflineBanner';
 import { WelcomeTour } from './components/WelcomeTour';
 import { WhatsNewModal } from './components/WhatsNewModal';
@@ -18,8 +19,11 @@ import {
 } from './hooks/useAssignments';
 import { AuthProvider, useAuth } from './hooks/useAuth';
 import { useConversations } from './hooks/useConversations';
+import { useMediaStatus } from './hooks/useMediaStatus';
+import { useMusicStatus } from './hooks/useMusicStatus';
 import { useNotifications } from './hooks/useNotifications';
 import { usePresenceHeartbeat } from './hooks/usePresence';
+import { usePushNotifications } from './hooks/usePushNotifications';
 import { ThemeProvider } from './hooks/useTheme';
 import { ToastProvider, useToast } from './hooks/useToast';
 import { SUPPORT_EMAIL } from './lib/config';
@@ -69,11 +73,17 @@ const SafetyTipsPage = lazy(() =>
 const SupportPage = lazy(() =>
   import('./pages/legal/Support').then((m) => ({ default: m.SupportPage }))
 );
+const MusicTermsPage = lazy(() =>
+  import('./pages/legal/MusicTerms').then((m) => ({ default: m.MusicTermsPage }))
+);
 const CaptionThis = lazy(() =>
   import('./pages/games/CaptionThis').then((m) => ({ default: m.CaptionThis }))
 );
 const EmojiGuess = lazy(() =>
   import('./pages/games/EmojiGuess').then((m) => ({ default: m.EmojiGuess }))
+);
+const GuessArena = lazy(() =>
+  import('./pages/games/GuessArena').then((m) => ({ default: m.GuessArena }))
 );
 const GuessFootballer = lazy(() =>
   import('./pages/games/GuessFootballer').then((m) => ({ default: m.GuessFootballer }))
@@ -92,6 +102,9 @@ const TriviaMaster = lazy(() =>
 );
 const TruthOrDare = lazy(() =>
   import('./pages/games/TruthOrDare').then((m) => ({ default: m.TruthOrDare }))
+);
+const SuperTournament = lazy(() =>
+  import('./pages/games/SuperTournament').then((m) => ({ default: m.SuperTournament }))
 );
 const WouldYouRather = lazy(() =>
   import('./pages/games/WouldYouRather').then((m) => ({ default: m.WouldYouRather }))
@@ -178,6 +191,7 @@ function BadgeSync() {
   useConversations();
   useNotifications();
   useAssignments({ enableCelebrationWatcher: true });
+  usePushNotifications();
   return null;
 }
 
@@ -185,6 +199,8 @@ function AppRoutes() {
   const { user, bannedSuspended, clearBannedSuspended } = useAuth();
   const { showToast } = useToast();
   usePresenceHeartbeat(Boolean(user));
+  useMusicStatus();
+  useMediaStatus();
   const [celebrationQueue, setCelebrationQueue] = useState<CelebrationPayload[]>([]);
 
   useEffect(() => {
@@ -202,6 +218,7 @@ function AppRoutes() {
         durationMs: 14000,
         onAction: () => {
           if (worker) {
+            window.dispatchEvent(new CustomEvent('tc:sw-accept-update'));
             worker.postMessage({ type: 'SKIP_WAITING' });
           } else {
             window.location.reload();
@@ -212,6 +229,18 @@ function AppRoutes() {
     window.addEventListener('tc:sw-update', onSwUpdate);
     return () => window.removeEventListener('tc:sw-update', onSwUpdate);
   }, [showToast]);
+
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'tc:open-route' && typeof event.data.url === 'string') {
+        const target = event.data.url.startsWith('/') ? event.data.url : `/${event.data.url}`;
+        window.location.hash = `#${target}`;
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
+  }, []);
 
   if (bannedSuspended) {
     return <BannedAccountScreen onBack={clearBannedSuspended} />;
@@ -224,6 +253,7 @@ function AppRoutes() {
       <OfflineBanner />
       <InstallPrompt />
       {user && <BadgeSync />}
+      {user && <NotificationGateModal />}
       {user && <DailyRewardHost />}
       {user && <WelcomeTour />}
       {user && <WhatsNewModal />}
@@ -261,6 +291,7 @@ function AppRoutes() {
           <Route path="/dating-rules" element={<DatingRulesPage />} />
           <Route path="/safety-tips" element={<SafetyTipsPage />} />
           <Route path="/support" element={<SupportPage />} />
+          <Route path="/music-terms" element={<MusicTermsPage />} />
 
           <Route
             path="/home"
@@ -459,6 +490,22 @@ function AppRoutes() {
             element={
               <RequireAuth>
                 <GuessFootballer />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/games/guess-arena"
+            element={
+              <RequireAuth>
+                <GuessArena />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/games/super-tournament"
+            element={
+              <RequireAuth>
+                <SuperTournament />
               </RequireAuth>
             }
           />

@@ -8,6 +8,8 @@ import type { GameItem } from '../lib/types';
 
 export function resolveGamePath(game: Pick<GameItem, 'id' | 'name'>): string {
   const key = `${game.id} ${game.name}`.toLowerCase();
+  if (/super\s*tournament/i.test(key)) return '/games/super-tournament';
+  if (/face\s*&\s*logo|guess arena/i.test(key)) return '/games/guess-arena';
   if (key.includes('caption')) return '/games/caption-this';
   if (key.includes('never') || key.includes('ever')) return '/games/never-have-i-ever';
   if (key.includes('trivia') || key.includes('master')) return '/games/trivia-master';
@@ -73,6 +75,30 @@ export function Games() {
           description:
             'Write the funniest caption for the picture, beat the deadline, and win community votes.',
           icon: '💬',
+          best_score: null,
+        });
+      }
+
+      const hasGuessArena = mapped.some((g) => /face\s*&\s*logo|guess arena/i.test(g.name));
+      if (!hasGuessArena) {
+        mapped.unshift({
+          id: 'guess-arena',
+          name: 'Face & Logo Guess 🎯',
+          description:
+            '22 photo categories: Footballers, Stadiums, Celebrities, Flags, Landmarks, Nature, Gaming & No-Name Logos.',
+          icon: '🎯',
+          best_score: null,
+        });
+      }
+
+      const hasSuperTournament = mapped.some((g) => /super\s*tournament/i.test(g.name));
+      if (!hasSuperTournament) {
+        mapped.unshift({
+          id: 'super-tournament',
+          name: 'Super Tournament 🏆',
+          description:
+            'Host or join live 6-category knockout cups with countdowns & unlockable Super Profiles, Chat Themes & Story Frames.',
+          icon: '🏆',
           best_score: null,
         });
       }

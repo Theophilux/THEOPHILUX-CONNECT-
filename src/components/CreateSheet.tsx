@@ -22,32 +22,31 @@ interface CreateOption {
 export function CreateSheet({ open, onClose, onOpenStoryCreator }: CreateSheetProps) {
   const navigate = useNavigate();
   const pushedHistoryRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const touchStartYRef = useRef<number | null>(null);
   const [dragOffsetY, setDragOffsetY] = useState(0);
 
-  const dismiss = useCallback(
-    (popHistory = true) => {
-      setDragOffsetY(0);
-      if (popHistory && pushedHistoryRef.current) {
-        pushedHistoryRef.current = false;
-        window.history.back();
-      } else {
-        pushedHistoryRef.current = false;
-      }
-      onClose();
-    },
-    [onClose]
-  );
+  const dismiss = useCallback((popHistory = true) => {
+    setDragOffsetY(0);
+    if (popHistory && pushedHistoryRef.current) {
+      pushedHistoryRef.current = false;
+      window.history.back();
+    } else {
+      pushedHistoryRef.current = false;
+    }
+    onCloseRef.current();
+  }, []);
 
   const navigateFromSheet = useCallback(
     (to: string) => {
       const replaceCurrent = pushedHistoryRef.current;
       pushedHistoryRef.current = false;
       setDragOffsetY(0);
-      onClose();
+      onCloseRef.current();
       navigate(to, { replace: replaceCurrent });
     },
-    [navigate, onClose]
+    [navigate]
   );
 
   useEffect(() => {
@@ -59,7 +58,7 @@ export function CreateSheet({ open, onClose, onOpenStoryCreator }: CreateSheetPr
       if (pushedHistoryRef.current) {
         pushedHistoryRef.current = false;
         setDragOffsetY(0);
-        onClose();
+        onCloseRef.current();
       }
     };
 
@@ -67,7 +66,7 @@ export function CreateSheet({ open, onClose, onOpenStoryCreator }: CreateSheetPr
     return () => {
       window.removeEventListener('popstate', handlePopState);
     };
-  }, [open, onClose]);
+  }, [open]);
 
   const handleTouchStart = (e: TouchEvent<HTMLDivElement>) => {
     touchStartYRef.current = e.touches[0].clientY;

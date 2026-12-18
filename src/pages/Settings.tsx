@@ -23,19 +23,24 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Avatar } from '../components/Avatar';
 import { BottomNav } from '../components/BottomNav';
 import { GradientButton } from '../components/GradientButton';
 import { MobileShell } from '../components/MobileShell';
+import { PushPermissionCard } from '../components/PushPermissionCard';
+import { StorageCard } from '../components/admin/StorageCard';
 import { CloseFriendsManager } from '../components/stories/CloseFriendsManager';
 import { useAuth } from '../hooks/useAuth';
 import { useDataSaver } from '../hooks/useDataSaver';
 import { useIsAdultUser } from '../hooks/useDating';
+import { useIsAdmin } from '../hooks/useIsAdmin';
+import { useMusicStatus } from '../hooks/useMusicStatus';
 import { useTheme } from '../hooks/useTheme';
 import { useToast } from '../hooks/useToast';
 import { useWallet } from '../hooks/useWallet';
+import { APP_VERSION } from '../lib/config';
 import { exportMyData } from '../lib/exportMyData';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { BlockedUserItem, ThemePreference, UserSettings, WhatsappVisibility } from '../lib/types';
@@ -44,9 +49,16 @@ export function Settings() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { user, profile, refreshProfile, signOut } = useAuth();
+  const userId = user?.id ?? null;
   const { ready: adultReady, isAdult } = useIsAdultUser();
+  const { isAdmin } = useIsAdmin();
+  const { enabled: musicEnabled, environment: musicEnv } = useMusicStatus();
   const { dataSaver, setDataSaver } = useDataSaver();
   const { theme, setThemeMode } = useTheme();
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+  const setThemeModeRef = useRef(setThemeMode);
+  setThemeModeRef.current = setThemeMode;
   const { showToast } = useToast();
   const { refreshWallet } = useWallet();
   const [devRefreshingWallet, setDevRefreshingWallet] = useState(false);
@@ -67,6 +79,9 @@ export function Settings() {
     notify_follows: true,
     notify_mentions: true,
     notify_dares: true,
+    notify_messages: true,
+    notify_matches: true,
+    notify_tournaments: true,
     show_activity_status: true,
   });
 
@@ -110,7 +125,7 @@ export function Settings() {
   }, [loading, searchParams]);
 
   useEffect(() => {
-    if (!user || !isSupabaseConfigured) {
+    if (!userId || !isSupabaseConfigured) {
       setLoading(false);
       return;
     }
@@ -118,22 +133,36 @@ export function Settings() {
     let cancelled = false;
     (async () => {
       try {
-        // Load settings with upsert if missing
-        let { data: sData } = await supabase
+        // Load settings with upsert if missing (try extended push columns first, fall back cleanly)
+        let sData: Record<string, unknown> | null = null;
+        const extRes = await supabase
           .from('user_settings')
           .select(
-            'user_id, theme, notify_likes, notify_comments, notify_follows, notify_mentions, notify_dares, show_activity_status'
+            'user_id, theme, notify_likes, notify_comments, notify_follows, notify_mentions, notify_dares, notify_messages, notify_matches, notify_tournaments, show_activity_status'
           )
-          .eq('user_id', user.id)
+          .eq('user_id', userId)
           .maybeSingle();
+
+        if (!extRes.error && extRes.data) {
+          sData = extRes.data as Record<string, unknown>;
+        } else {
+          const baseRes = await supabase
+            .from('user_settings')
+            .select(
+              'user_id, theme, notify_likes, notify_comments, notify_follows, notify_mentions, notify_dares, show_activity_status'
+            )
+            .eq('user_id', userId)
+            .maybeSingle();
+          sData = (baseRes.data as Record<string, unknown> | null) ?? null;
+        }
 
         if (!sData) {
           const { data: inserted } = await supabase
             .from('user_settings')
             .upsert(
               {
-                user_id: user.id,
-                theme,
+                user_id: userId,
+                theme: themeRef.current,
                 notify_likes: true,
                 notify_comments: true,
                 notify_follows: true,
@@ -145,25 +174,30 @@ export function Settings() {
             )
             .select()
             .single();
-          sData = inserted;
+          sData = (inserted as Record<string, unknown> | null) ?? null;
         }
 
         const [contactRes, blocksRes] = await Promise.all([
           supabase
             .from('contacts')
             .select('whatsapp_visibility')
-            .eq('user_id', user.id)
+            .eq('user_id', userId)
             .maybeSingle(),
-          supabase.from('blocks').select('blocked_id').eq('blocker_id', user.id),
+          supabase.from('blocks').select('blocked_id').eq('blocker_id', userId),
         ]);
 
         if (cancelled) return;
 
         if (sData) {
-          const loaded = sData as UserSettings;
-          setSettings(loaded);
+          const loaded = sData as unknown as UserSettings;
+          setSettings({
+            ...loaded,
+            notify_messages: loaded.notify_messages ?? true,
+            notify_matches: loaded.notify_matches ?? true,
+            notify_tournaments: loaded.notify_tournaments ?? true,
+          });
           if (loaded.theme === 'dark' || loaded.theme === 'light' || loaded.theme === 'system') {
-            setThemeMode(loaded.theme);
+            setThemeModeRef.current(loaded.theme);
           }
         }
 
@@ -196,7 +230,7 @@ export function Settings() {
     return () => {
       cancelled = true;
     };
-  }, [setThemeMode, theme, user]);
+  }, [userId]);
 
   const updateSettingsPatch = async (patch: Partial<UserSettings>) => {
     const next = { ...settings, ...patch };
@@ -207,7 +241,23 @@ export function Settings() {
       const { error } = await supabase
         .from('user_settings')
         .upsert({ ...next, user_id: user.id }, { onConflict: 'user_id' });
-      if (error) throw error;
+      if (error) {
+        // Fallback if push preference columns migration hasn't been executed yet
+        const basePayload = {
+          user_id: user.id,
+          theme: next.theme,
+          notify_likes: next.notify_likes,
+          notify_comments: next.notify_comments,
+          notify_follows: next.notify_follows,
+          notify_mentions: next.notify_mentions,
+          notify_dares: next.notify_dares,
+          show_activity_status: next.show_activity_status,
+        };
+        const { error: baseErr } = await supabase
+          .from('user_settings')
+          .upsert(basePayload, { onConflict: 'user_id' });
+        if (baseErr) throw baseErr;
+      }
     } catch {
       showToast('Could not save setting right now.', 'error');
     }
@@ -625,19 +675,23 @@ export function Settings() {
             </section>
 
             {/* NOTIFICATIONS */}
-            <section className="space-y-2">
+            <section className="space-y-2.5">
               <h2 className="flex items-center gap-1.5 px-1 text-xs font-bold uppercase tracking-wider text-[#76768C] dark:text-[#9898B0]">
                 <Bell size={13} />
                 <span>Notifications</span>
               </h2>
+              <PushPermissionCard variant="settings" />
               <div className="overflow-hidden rounded-3xl border border-black/8 dark:border-white/10 bg-white dark:bg-[#15151F] divide-y divide-black/6 dark:divide-white/8">
                 {(
                   [
+                    { key: 'notify_messages', label: 'Texts & voice messages' },
                     { key: 'notify_likes', label: 'Likes' },
                     { key: 'notify_comments', label: 'Comments & replies' },
-                    { key: 'notify_follows', label: 'New followers' },
+                    { key: 'notify_follows', label: 'New followers & requests' },
                     { key: 'notify_mentions', label: 'Mentions & tags' },
                     { key: 'notify_dares', label: 'Dares & challenges' },
+                    { key: 'notify_matches', label: 'Dating matches' },
+                    { key: 'notify_tournaments', label: 'Super Tournaments' },
                   ] as const
                 ).map((item) => (
                   <label
@@ -647,7 +701,7 @@ export function Settings() {
                     <span className="text-sm font-semibold">{item.label}</span>
                     <input
                       type="checkbox"
-                      checked={settings[item.key]}
+                      checked={Boolean(settings[item.key] ?? true)}
                       onChange={(e) =>
                         updateSettingsPatch({ [item.key]: e.target.checked })
                       }
@@ -712,6 +766,23 @@ export function Settings() {
                   <span>Support &amp; Help</span>
                   <ChevronRight size={16} className="text-[#76768C]" />
                 </Link>
+                <Link
+                  to="/music-terms"
+                  className="flex min-h-[50px] w-full items-center justify-between px-4 text-sm font-semibold hover:bg-black/[0.02] dark:hover:bg-white/[0.03]"
+                >
+                  <span>Music terms</span>
+                  <ChevronRight size={16} className="text-[#76768C]" />
+                </Link>
+                {isAdmin && musicEnabled && musicEnv === 'trial' && (
+                  <div className="flex min-h-[44px] items-center justify-between px-4 text-xs">
+                    <span className="font-semibold text-[#76768C] dark:text-[#9898B0]">
+                      Music status
+                    </span>
+                    <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-extrabold text-amber-600 dark:text-amber-300">
+                      Music: TRIAL mode
+                    </span>
+                  </div>
+                )}
                 {adultReady && isAdult && (
                   <Link
                     to="/dating-rules"
@@ -721,7 +792,7 @@ export function Settings() {
                     <ChevronRight size={16} className="text-[#76768C]" />
                   </Link>
                 )}
-                {profile?.username === 'theophilux' && (
+                {isAdmin && (
                   <button
                     type="button"
                     disabled={devRefreshingWallet}
@@ -749,6 +820,35 @@ export function Settings() {
               </div>
             </section>
 
+            {/* ADMIN PANEL & STORAGE */}
+            {isAdmin && (
+              <section className="space-y-2.5">
+                <h2 className="flex items-center gap-1.5 px-1 text-xs font-bold uppercase tracking-wider text-[#76768C] dark:text-[#9898B0]">
+                  <Shield size={13} />
+                  <span>Founder Admin</span>
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => navigate('/admin')}
+                  className="flex min-h-[54px] w-full items-center justify-between rounded-3xl border border-[#EC4899]/35 bg-white dark:bg-[#15151F] px-4 text-sm font-bold hover:border-[#EC4899] transition-colors cursor-pointer"
+                >
+                  <span className="flex items-center gap-3">
+                    <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-gradient text-white shadow-sm">
+                      <Shield size={17} />
+                    </span>
+                    <span className="text-left">
+                      <span className="block text-sm font-bold">Open Admin Panel</span>
+                      <span className="block text-[11px] font-normal text-[#76768C] dark:text-[#9898B0]">
+                        Users, Posts, Stories, Classes, Broadcasts &amp; Logs
+                      </span>
+                    </span>
+                  </span>
+                  <ChevronRight size={17} className="text-[#EC4899]" />
+                </button>
+                <StorageCard />
+              </section>
+            )}
+
             {/* DANGER ZONE */}
             <section className="space-y-2 pt-1">
               <h2 className="flex items-center gap-1.5 px-1 text-xs font-bold uppercase tracking-wider text-rose-500">
@@ -774,8 +874,8 @@ export function Settings() {
               </div>
             </section>
 
-            <footer className="pt-2 pb-2 text-center text-xs font-medium text-[#76768C] dark:text-[#8E8EA8]">
-              Theophilux Connect v1.0 · Made in Kenya 🇰🇪 with 💜
+            <footer className="pt-2 pb-2 text-center text-xs font-medium text-[#76768C] dark:text-[#8E8EA8] tabular-nums">
+              Theophilux Connect v{APP_VERSION} · Made in Kenya 🇰🇪 with 💜
             </footer>
           </main>
         )}

@@ -229,13 +229,13 @@ export const FEATURE_LIST: FeatureTileDefinition[] = [
   },
   {
     id: 'admin_panel',
-    label: 'Admin',
+    label: 'Admin Panel',
     emoji: '🛡️',
     group: 'Account',
     route: '/admin',
     exists: true,
     adminOnly: true,
-    keywords: ['moderation', 'reports', 'users', 'dashboard'],
+    keywords: ['moderation', 'reports', 'users', 'dashboard', 'posts', 'stories', 'xp', 'gems', 'broadcast', 'founder'],
   },
 
   // Share

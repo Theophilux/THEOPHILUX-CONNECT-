@@ -18,6 +18,7 @@ import { Avatar } from '../components/Avatar';
 import { BottomNav } from '../components/BottomNav';
 import { GradientButton } from '../components/GradientButton';
 import { MobileShell } from '../components/MobileShell';
+import { PushPermissionCard } from '../components/PushPermissionCard';
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { useNotifications } from '../hooks/useNotifications';
 import { formatTimeAgo } from '../lib/timeUtils';
@@ -77,6 +78,14 @@ function NotificationRow({
         return item.message
           ? `asked you to verify ${item.message}`
           : 'asked you to verify them';
+      case 'message':
+        return item.message ? `sent you a message: ${item.message}` : 'sent you a message';
+      case 'dating_match':
+        return item.message || 'matched with you! Say hi 💕';
+      case 'tournament':
+        return item.message || 'Super Tournament update 🏆';
+      case 'broadcast':
+        return item.message || 'sent an announcement';
       default:
         return item.message || 'interacted with you';
     }
@@ -291,6 +300,18 @@ export function Notifications() {
       navigate('/challenges?filter=for_me');
       return;
     }
+    if (item.type === 'message') {
+      navigate('/chats');
+      return;
+    }
+    if (item.type === 'dating_match') {
+      navigate('/dating');
+      return;
+    }
+    if (item.type === 'tournament') {
+      navigate('/games/super-tournament');
+      return;
+    }
     if (item.post_id) {
       const commentQuery = item.comment_id ? `?comment=${encodeURIComponent(item.comment_id)}` : '';
       navigate(`/post/${item.post_id}${commentQuery}`);
@@ -321,6 +342,7 @@ export function Notifications() {
         </header>
 
         <main className="flex-1">
+          <PushPermissionCard variant="banner" />
           {followRequestCount > 0 && (
             <button
               type="button"

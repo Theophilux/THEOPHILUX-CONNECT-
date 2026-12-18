@@ -145,6 +145,7 @@ export function StoryArchive() {
                       <img
                         src={st.media_url}
                         alt={st.caption || `Story from ${dateLabel}`}
+                        loading="lazy"
                         referrerPolicy="no-referrer"
                         className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
                       />

@@ -29,6 +29,8 @@ interface ChatBubbleProps {
   onOpenActions: (message: ChatMessage) => void;
   onToggleReaction: (messageId: string, emoji: string) => void;
   onJumpToMessage?: (messageId: string) => void;
+  bubbleMineClass?: string;
+  bubbleOtherClass?: string;
 }
 
 export function ChatBubble({
@@ -50,6 +52,8 @@ export function ChatBubble({
   onOpenActions,
   onToggleReaction,
   onJumpToMessage,
+  bubbleMineClass,
+  bubbleOtherClass,
 }: ChatBubbleProps) {
   const pressTimerRef = useRef<number | null>(null);
   const startPosRef = useRef<{ x: number; y: number } | null>(null);
@@ -190,8 +194,12 @@ export function ChatBubble({
             }}
             className={`relative overflow-hidden select-text ${
               isMine
-                ? 'rounded-2xl rounded-br-sm bg-brand-gradient text-white shadow-sm'
-                : 'rounded-2xl rounded-bl-sm border border-black/6 dark:border-white/8 bg-white dark:bg-[#1B1B27] text-[#111118] dark:text-[#F5F5FA]'
+                ? bubbleMineClass
+                  ? `rounded-2xl rounded-br-sm text-white shadow-sm ${bubbleMineClass}`
+                  : 'rounded-2xl rounded-br-sm bg-brand-gradient text-white shadow-sm'
+                : bubbleOtherClass
+                  ? `rounded-2xl rounded-bl-sm ${bubbleOtherClass}`
+                  : 'rounded-2xl rounded-bl-sm border border-black/6 dark:border-white/8 bg-white dark:bg-[#1B1B27] text-[#111118] dark:text-[#F5F5FA]'
             } ${onlyMediaCard ? 'p-1.5' : 'px-3.5 py-2.5'}`}
           >
             {/* Quoted Reply Inside Bubble */}
@@ -229,6 +237,7 @@ export function ChatBubble({
                 <img
                   src={imageUrl}
                   alt="Shared in chat"
+                  loading="lazy"
                   referrerPolicy="no-referrer"
                   className="max-h-64 w-full max-w-[240px] object-cover"
                 />

@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Bookmark,
   Camera,
+  ExternalLink,
   Heart,
   Loader2,
   MapPin,
@@ -16,16 +17,19 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Avatar } from '../components/Avatar';
 import { CommentsSheet } from '../components/CommentsSheet';
 import { MobileShell } from '../components/MobileShell';
+import { MusicChip } from '../components/music/MusicChip';
+import { SoundSheet } from '../components/music/SoundSheet';
 import { PostMenu } from '../components/PostMenu';
 import { RichText } from '../components/RichText';
 import { ShareSheet } from '../components/ShareSheet';
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { useAuth } from '../hooks/useAuth';
+import { usePostMusicMap } from '../hooks/useContentMusic';
 import { useDataSaver } from '../hooks/useDataSaver';
 import {
   cancelFollowRequestRpc,
@@ -34,6 +38,18 @@ import {
   unfollowUser,
 } from '../hooks/useFollow';
 import { useToast } from '../hooks/useToast';
+import {
+  getGlobalMediaMuted,
+  setGlobalMediaMuted,
+  stopAllMusic,
+  subscribeGlobalMediaMuted,
+} from '../lib/audioPreview';
+import { parseSocialEmbed } from '../lib/socialEmbeds';
+import { deleteMedia } from '../lib/mediaDelete';
+import {
+  resolveSongs,
+  type ContentMusicAttachment,
+} from '../lib/music';
 import { CURATED_REELS } from '../lib/reelsData';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { FeedPost, FollowRelationStatus } from '../lib/types';
@@ -137,8 +153,10 @@ function mapSupabaseReel(p: FeedPost): ReelFeedEntry {
 
 function ReelSlide({
   reel,
+  musicAttachment,
   isActive,
   isNextPreload,
+  modalPaused,
   dataSaver,
   muted,
   followStatus,
@@ -150,10 +168,13 @@ function ReelSlide({
   onOpenComments,
   onOpenShare,
   onOpenMenu,
+  onOpenSoundSheet,
 }: {
   reel: ReelFeedEntry;
+  musicAttachment?: ContentMusicAttachment | null;
   isActive: boolean;
   isNextPreload: boolean;
+  modalPaused: boolean;
   dataSaver: boolean;
   muted: boolean;
   followStatus: FollowRelationStatus;
@@ -165,10 +186,13 @@ function ReelSlide({
   onOpenComments: (reel: ReelFeedEntry) => void;
   onOpenShare: (reel: ReelFeedEntry) => void;
   onOpenMenu: (reel: ReelFeedEntry) => void;
+  onOpenSoundSheet: (attachment: ContentMusicAttachment) => void;
 }) {
   const navigate = useNavigate();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const prevVidTimeRef = useRef(0);
+  const retriedExpiredRef = useRef(false);
 
   const [pausedByUser, setPausedByUser] = useState(false);
   const [userStartedInDataSaver, setUserStartedInDataSaver] = useState(false);
@@ -176,9 +200,77 @@ function ReelSlide({
   const [expandedCaption, setExpandedCaption] = useState(false);
   const [showPlayPauseIcon, setShowPlayPauseIcon] = useState<'play' | 'pause' | null>(null);
   const [heartAnim, setHeartAnim] = useState<{ x: number; y: number; id: number } | null>(null);
+  const [resolvedAudioUrl, setResolvedAudioUrl] = useState<string | null>(null);
+  const [musicUnavailable, setMusicUnavailable] = useState(false);
+  const [videoFailed, setVideoFailed] = useState(false);
   const lastTapRef = useRef(0);
 
-  const shouldPlay = isActive && !pausedByUser && (!dataSaver || userStartedInDataSaver);
+  useEffect(() => {
+    setVideoFailed(false);
+  }, [reel.videoUrl]);
+
+  const socialEmbed = useMemo(() => parseSocialEmbed(reel.videoUrl), [reel.videoUrl]);
+  const shouldPlay =
+    !socialEmbed && isActive && !modalPaused && !pausedByUser && (!dataSaver || userStartedInDataSaver);
+  const hasSoundstripe = Boolean(musicAttachment && !musicUnavailable);
+  const activeAudioSrc = hasSoundstripe ? resolvedAudioUrl : reel.audioUrl || null;
+
+  useEffect(() => {
+    setResolvedAudioUrl(null);
+    setMusicUnavailable(false);
+    retriedExpiredRef.current = false;
+  }, [musicAttachment?.song_id]);
+
+  // Resolve fresh Soundstripe previewUrl for active reel (and next reel if not Data Saver)
+  useEffect(() => {
+    if (!musicAttachment || musicUnavailable) return;
+    const allowFetch = isActive || (isNextPreload && !dataSaver);
+    if (!allowFetch) return;
+    if (dataSaver && isActive && !userStartedInDataSaver && muted) return;
+
+    let cancelled = false;
+    resolveSongs([musicAttachment.song_id], false)
+      .then(({ tracksById, missingIds }) => {
+        if (cancelled) return;
+        const found = tracksById[musicAttachment.song_id];
+        if (!found?.previewUrl || missingIds.includes(musicAttachment.song_id)) {
+          setMusicUnavailable(true);
+          setResolvedAudioUrl(null);
+          return;
+        }
+        setResolvedAudioUrl(found.previewUrl);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setMusicUnavailable(true);
+          setResolvedAudioUrl(null);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    dataSaver,
+    isActive,
+    isNextPreload,
+    musicAttachment,
+    musicUnavailable,
+    muted,
+    userStartedInDataSaver,
+  ]);
+
+  // Pause audio if page becomes hidden
+  useEffect(() => {
+    if (!isActive) return;
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') {
+        audioRef.current?.pause();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [isActive]);
 
   // Autoplay when active (unless Data Saver pauses autoplay until tapped)
   useEffect(() => {
@@ -187,7 +279,7 @@ function ReelSlide({
 
     if (shouldPlay) {
       vid.muted = muted;
-      vid.volume = 1.0;
+      vid.volume = hasSoundstripe && musicAttachment ? musicAttachment.original_volume : 1.0;
       Promise.resolve(vid.play()).catch(() => {
         vid.muted = true;
         Promise.resolve(vid.play()).catch(() => {});
@@ -197,22 +289,35 @@ function ReelSlide({
     }
 
     const aud = audioRef.current;
-    if (aud && reel.audioUrl) {
+    if (aud && activeAudioSrc) {
       aud.muted = muted;
-      aud.volume = 1.0;
+      aud.volume = hasSoundstripe && musicAttachment ? musicAttachment.music_volume : 1.0;
       if (shouldPlay && !muted) {
+        if (hasSoundstripe && musicAttachment) {
+          const clipEnd = musicAttachment.start_sec + musicAttachment.clip_sec;
+          if (aud.currentTime < musicAttachment.start_sec || aud.currentTime >= clipEnd) {
+            try {
+              aud.currentTime = musicAttachment.start_sec;
+            } catch {
+              // metadata not loaded yet; onLoadedMetadata handles it
+            }
+          }
+        }
         Promise.resolve(aud.play()).catch(() => {});
       } else {
         aud.pause();
       }
     }
-  }, [shouldPlay, muted, reel.audioUrl]);
+  }, [activeAudioSrc, hasSoundstripe, musicAttachment, muted, shouldPlay]);
 
   useEffect(() => {
     if (!isActive) {
       setPausedByUser(false);
       setUserStartedInDataSaver(false);
       setExpandedCaption(false);
+      if (audioRef.current) {
+        audioRef.current.pause();
+      }
     }
   }, [isActive]);
 
@@ -257,33 +362,127 @@ function ReelSlide({
   };
 
   const isMine = currentUserId === reel.user_id;
-  const preloadMode = isActive ? 'auto' : dataSaver ? (isNextPreload ? 'metadata' : 'none') : 'metadata';
+  const preloadMode = dataSaver && !isActive && !isNextPreload ? 'none' : 'metadata';
 
   return (
     <section className="relative h-full w-full shrink-0 snap-start overflow-hidden bg-black">
       <div onClick={handleScreenTap} className="relative h-full w-full cursor-pointer">
-        <video
-          ref={videoRef}
-          src={reel.videoUrl}
-          poster={reel.posterUrl}
-          preload={preloadMode}
-          playsInline
-          loop
-          muted={muted}
-          onTimeUpdate={(e) => {
-            const v = e.currentTarget;
-            if (v.duration) setProgress((v.currentTime / v.duration) * 100);
-          }}
-          className="h-full w-full object-cover"
-        />
+        {socialEmbed ? (
+          <div className="relative flex h-full w-full items-center justify-center bg-black pt-14 pb-28">
+            <iframe
+              src={socialEmbed.embedUrl}
+              title={reel.caption || `${socialEmbed.label} Reel`}
+              loading={isActive || isNextPreload ? 'eager' : 'lazy'}
+              allow="autoplay; encrypted-media; picture-in-picture"
+              allowFullScreen
+              sandbox="allow-scripts allow-same-origin allow-popups allow-presentation"
+              referrerPolicy="strict-origin-when-cross-origin"
+              className="h-full w-full max-w-[420px] rounded-2xl border-0 bg-black"
+            />
+            <a
+              href={socialEmbed.sourceUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              className="absolute left-3 top-16 z-20 inline-flex items-center gap-1 rounded-full bg-black/65 px-2.5 py-1 text-[10.5px] font-bold text-white backdrop-blur-md hover:bg-black/85"
+            >
+              <ExternalLink size={11} />
+              <span>{socialEmbed.label}</span>
+            </a>
+          </div>
+        ) : videoFailed ? (
+          <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[#15151F] text-white/70">
+            <Play size={30} className="opacity-60" />
+            <span className="text-sm font-semibold">Video unavailable</span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setVideoFailed(false);
+              }}
+              className="mt-1 rounded-full border border-white/20 px-4 py-1.5 text-xs font-bold text-white hover:bg-white/10 cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <video
+            ref={videoRef}
+            src={reel.videoUrl}
+            poster={reel.posterUrl}
+            preload={preloadMode}
+            playsInline
+            loop
+            muted={muted}
+            onError={() => {
+              console.warn('REEL_VIDEO_FAILED', reel.videoUrl);
+              setVideoFailed(true);
+            }}
+            onTimeUpdate={(e) => {
+              const v = e.currentTarget;
+              if (v.duration) setProgress((v.currentTime / v.duration) * 100);
+              if (hasSoundstripe && musicAttachment && audioRef.current) {
+                if (prevVidTimeRef.current > 2 && v.currentTime < 0.5) {
+                  audioRef.current.currentTime = musicAttachment.start_sec;
+                }
+              }
+              prevVidTimeRef.current = v.currentTime;
+            }}
+            className="h-full w-full object-cover"
+          />
+        )}
 
-        {reel.audioUrl && (
-          <audio ref={audioRef} src={reel.audioUrl} loop muted={muted} />
+        {activeAudioSrc && (
+          <audio
+            ref={audioRef}
+            src={activeAudioSrc}
+            preload="none"
+            controlsList="nodownload"
+            playsInline
+            loop={!hasSoundstripe}
+            muted={muted}
+            onLoadedMetadata={(e) => {
+              if (hasSoundstripe && musicAttachment) {
+                e.currentTarget.currentTime = musicAttachment.start_sec;
+              }
+            }}
+            onTimeUpdate={(e) => {
+              if (!hasSoundstripe || !musicAttachment) return;
+              const endSec = musicAttachment.start_sec + musicAttachment.clip_sec;
+              if (e.currentTarget.currentTime >= endSec - 0.08) {
+                e.currentTarget.currentTime = musicAttachment.start_sec;
+                Promise.resolve(e.currentTarget.play()).catch(() => {});
+              }
+            }}
+            onEnded={(e) => {
+              if (!hasSoundstripe || !musicAttachment) return;
+              e.currentTarget.currentTime = musicAttachment.start_sec;
+              Promise.resolve(e.currentTarget.play()).catch(() => {});
+            }}
+            onError={async () => {
+              if (!hasSoundstripe || !musicAttachment) return;
+              if (!retriedExpiredRef.current) {
+                retriedExpiredRef.current = true;
+                try {
+                  const { tracksById } = await resolveSongs([musicAttachment.song_id], true);
+                  const fresh = tracksById[musicAttachment.song_id]?.previewUrl;
+                  if (fresh) {
+                    setResolvedAudioUrl(fresh);
+                    return;
+                  }
+                } catch {
+                  // fall through
+                }
+              }
+              setMusicUnavailable(true);
+              setResolvedAudioUrl(null);
+            }}
+          />
         )}
 
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/35 via-transparent to-black/85" />
 
-        {dataSaver && !userStartedInDataSaver && isActive && (
+        {!socialEmbed && dataSaver && !userStartedInDataSaver && isActive && (
           <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-black/35">
             <div className="flex h-16 w-16 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-md">
               <Play size={30} className="ml-0.5 fill-white" />
@@ -401,19 +600,30 @@ function ReelSlide({
             </div>
           )}
 
-          <div className="flex flex-wrap items-center gap-3 text-xs text-white/85">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs text-white/85">
             {reel.location && (
               <span className="inline-flex items-center gap-1">
                 <MapPin size={12} className="text-[#EC4899]" />
                 <span>{reel.location}</span>
               </span>
             )}
-            <span className="inline-flex items-center gap-1.5">
-              <Music size={12} className="text-[#EC4899]" />
-              <span className="truncate max-w-[190px]">
-                {reel.audioTitle || `Original Audio · @${reel.username}`}
+            {hasSoundstripe && musicAttachment ? (
+              <MusicChip
+                title={musicAttachment.title}
+                artist={musicAttachment.artist_name}
+                playing={shouldPlay && !muted}
+                showPlayButton={false}
+                variant="overlay"
+                onOpenSoundSheet={() => onOpenSoundSheet(musicAttachment)}
+              />
+            ) : (
+              <span className="inline-flex items-center gap-1.5">
+                <Music size={12} className="text-[#EC4899]" />
+                <span className="truncate max-w-[190px]">
+                  {reel.audioTitle || `Original Audio · @${reel.username}`}
+                </span>
               </span>
-            </span>
+            )}
           </div>
         </div>
 
@@ -499,6 +709,7 @@ function ReelSlide({
 export function Reels() {
   const navigate = useNavigate();
   const { user } = useAuth();
+  const userId = user?.id ?? null;
   const { showToast } = useToast();
 
   const [reels, setReels] = useState<ReelFeedEntry[]>([]);
@@ -507,12 +718,24 @@ export function Reels() {
   const [hasMore, setHasMore] = useState(true);
   const [activeIndex, setActiveIndex] = useState(0);
   const { dataSaver } = useDataSaver();
-  const [muted, setMuted] = useState(false);
+  const [muted, setMuted] = useState(() => getGlobalMediaMuted());
 
   const [followStateMap, setFollowStateMap] = useState<Record<string, FollowRelationStatus>>({});
   const [activeCommentsPost, setActiveCommentsPost] = useState<FeedPost | null>(null);
   const [sharePost, setSharePost] = useState<FeedPost | null>(null);
   const [menuPost, setMenuPost] = useState<FeedPost | null>(null);
+  const [activeSound, setActiveSound] = useState<ContentMusicAttachment | null>(null);
+
+  const reelIds = useMemo(() => reels.map((r) => r.id), [reels]);
+  const { musicMap, refreshPostMusic, removePostMusicLocal } = usePostMusicMap(reelIds);
+
+  useEffect(() => {
+    const unsub = subscribeGlobalMediaMuted(setMuted);
+    return () => {
+      unsub();
+      stopAllMusic();
+    };
+  }, []);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const skipRef = useRef(0);
@@ -537,8 +760,8 @@ export function Reels() {
             .eq('is_reel', true)
             .order('created_at', { ascending: false })
             .range(skip, skip + REELS_PAGE_SIZE - 1),
-          !append && user
-            ? supabase.from('follows').select('following_id').eq('follower_id', user.id)
+          !append && userId
+            ? supabase.from('follows').select('following_id').eq('follower_id', userId)
             : Promise.resolve({ data: null }),
         ]);
 
@@ -577,7 +800,7 @@ export function Reels() {
         setLoadingMore(false);
       }
     },
-    [user]
+    [userId]
   );
 
   useEffect(() => {
@@ -721,21 +944,24 @@ export function Reels() {
               <ReelSlide
                 key={reel.id}
                 reel={reel}
+                musicAttachment={musicMap[reel.id] ?? null}
                 isActive={idx === activeIndex}
                 isNextPreload={idx === activeIndex + 1}
+                modalPaused={Boolean(activeSound || menuPost || activeCommentsPost || sharePost)}
                 dataSaver={dataSaver}
                 muted={muted}
                 followStatus={
                   followStateMap[reel.user_id] ?? (reel.isFollowing ? 'following' : 'none')
                 }
                 currentUserId={user?.id}
-                onToggleMute={() => setMuted((m) => !m)}
+                onToggleMute={() => setGlobalMediaMuted(!muted)}
                 onToggleLike={handleToggleLike}
                 onToggleSave={handleToggleSave}
                 onToggleFollow={handleToggleFollow}
                 onOpenComments={(r) => setActiveCommentsPost(r)}
                 onOpenShare={(r) => setSharePost(r)}
                 onOpenMenu={(r) => setMenuPost(r)}
+                onOpenSoundSheet={(att) => setActiveSound(att)}
               />
             ))}
           </div>
@@ -765,22 +991,50 @@ export function Reels() {
       {menuPost && (
         <PostMenu
           post={menuPost}
+          musicAttachment={musicMap[menuPost.id] ?? null}
+          onMusicUpdated={refreshPostMusic}
+          onMusicRemoved={removePostMusicLocal}
           onClose={() => setMenuPost(null)}
           onToggleSave={handleToggleSave}
           onPostUpdated={(id, patch) =>
             setReels((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)))
           }
           onDeletePost={async (id) => {
+            const targetReel = reels.find((r) => r.id === id);
             setReels((prev) => prev.filter((r) => r.id !== id));
             if (user && isSupabaseConfigured && !id.startsWith('reel-')) {
-              await supabase.from('posts').delete().eq('id', id).eq('user_id', user.id);
-              showToast('Reel deleted', 'info');
+              const { error: delErr } = await supabase
+                .from('posts')
+                .delete()
+                .eq('id', id)
+                .eq('user_id', user.id);
+              if (!delErr) {
+                if (targetReel) {
+                  void deleteMedia([
+                    targetReel.videoUrl,
+                    targetReel.posterUrl,
+                    targetReel.media_url,
+                    ...(targetReel.media?.map((m) => m.url) ?? []),
+                  ]);
+                }
+                showToast('Reel deleted', 'info');
+              }
             }
           }}
           onUserBlocked={(blockedId) =>
             setReels((prev) => prev.filter((r) => r.user_id !== blockedId))
           }
           onNotInterested={(id) => setReels((prev) => prev.filter((r) => r.id !== id))}
+        />
+      )}
+
+      {activeSound && (
+        <SoundSheet
+          songId={activeSound.song_id}
+          initialTitle={activeSound.title}
+          initialArtist={activeSound.artist_name}
+          initialDurationSec={activeSound.duration_sec}
+          onClose={() => setActiveSound(null)}
         />
       )}
     </MobileShell>

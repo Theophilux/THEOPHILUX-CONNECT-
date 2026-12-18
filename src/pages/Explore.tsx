@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { AnimatePresence } from 'motion/react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { AvatarRing } from '../components/AvatarRing';
 import { BottomNav } from '../components/BottomNav';
@@ -22,6 +22,7 @@ import { PostCard } from '../components/PostCard';
 import { TitleChip } from '../components/TitleChip';
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { useAuth } from '../hooks/useAuth';
+import { usePostMusicMap } from '../hooks/useContentMusic';
 import {
   cancelFollowRequestRpc,
   followUserRpc,
@@ -30,6 +31,7 @@ import {
 } from '../hooks/useFollow';
 import { seedProfileStyles } from '../hooks/useProfileStyles';
 import { useToast } from '../hooks/useToast';
+import { getAllSeedFeedPosts, getSeedPeopleDirectory } from '../lib/seedUsers200';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type {
   FeedPost,
@@ -71,9 +73,25 @@ export function Explore() {
   const [activeCommentsPost, setActiveCommentsPost] = useState<FeedPost | null>(null);
   const viewerRef = useRef<HTMLDivElement | null>(null);
   const boostedIdsRef = useRef<Set<string>>(new Set());
+  const explorePostIds = useMemo(
+    () => (viewerIndex !== null ? explorePosts.map((p) => p.id) : []),
+    [explorePosts, viewerIndex]
+  );
+  const { musicMap, refreshPostMusic, removePostMusicLocal } = usePostMusicMap(explorePostIds);
 
   const fetchTrendingAndExplore = useCallback(async (skip: number, append: boolean) => {
     if (!isSupabaseConfigured) {
+      if (!append) {
+        setExplorePosts(getAllSeedFeedPosts().slice(0, 30));
+        setTrendingTags([
+          { tag: 'KenyaVibes', uses: 142 },
+          { tag: '254', uses: 118 },
+          { tag: 'CampusLife', uses: 96 },
+          { tag: 'Gengetone', uses: 84 },
+          { tag: 'NyamaChoma', uses: 67 },
+          { tag: 'TechKE', uses: 52 },
+        ]);
+      }
       setExploreLoading(false);
       setHasMore(false);
       return;
@@ -99,16 +117,25 @@ export function Explore() {
         );
       }
 
-      if (!append && !tagsRes.error && Array.isArray(tagsRes.data)) {
+      if (!append && !tagsRes.error && Array.isArray(tagsRes.data) && tagsRes.data.length > 0) {
         setTrendingTags(
           (tagsRes.data as Array<Record<string, unknown>>).map((r) => ({
             tag: String(r.tag ?? ''),
             uses: Number(r.uses ?? 0),
           }))
         );
+      } else if (!append) {
+        setTrendingTags([
+          { tag: 'KenyaVibes', uses: 142 },
+          { tag: '254', uses: 118 },
+          { tag: 'CampusLife', uses: 96 },
+          { tag: 'Gengetone', uses: 84 },
+          { tag: 'NyamaChoma', uses: 67 },
+          { tag: 'TechKE', uses: 52 },
+        ]);
       }
 
-      if (!postsRes.error && Array.isArray(postsRes.data)) {
+      if (!postsRes.error && Array.isArray(postsRes.data) && postsRes.data.length > 0) {
         const rows = (postsRes.data as FeedPost[]).map((p) => ({
           ...p,
           is_boosted: p.is_boosted || boostedIdsRef.current.has(p.id),
@@ -121,9 +148,15 @@ export function Explore() {
           return [...prev, ...rows.filter((p) => !seen.has(p.id))];
         });
       } else {
+        if (!append) {
+          setExplorePosts(getAllSeedFeedPosts().slice(0, 30));
+        }
         setHasMore(false);
       }
     } catch {
+      if (!append) {
+        setExplorePosts(getAllSeedFeedPosts().slice(0, 30));
+      }
       setHasMore(false);
     } finally {
       setExploreLoading(false);
@@ -157,8 +190,25 @@ export function Explore() {
   // Search accounts & tags when typing
   useEffect(() => {
     const trimmed = query.trim();
-    if (!trimmed || !isSupabaseConfigured) {
+    if (!trimmed) {
       setAccountResults([]);
+      setTagResults([]);
+      setSearching(false);
+      return;
+    }
+
+    if (!isSupabaseConfigured) {
+      const cleanLower = trimmed.replace(/^#|^@/, '').toLowerCase();
+      setAccountResults(
+        getSeedPeopleDirectory()
+          .filter(
+            (p) =>
+              p.username.toLowerCase().includes(cleanLower) ||
+              p.display_name.toLowerCase().includes(cleanLower) ||
+              (p.county || '').toLowerCase().includes(cleanLower)
+          )
+          .slice(0, 25)
+      );
       setTagResults([]);
       setSearching(false);
       return;
@@ -207,21 +257,34 @@ export function Explore() {
             is_spotlight: spotlightMap.get(p.id) ?? Boolean(p.is_spotlight),
           }));
 
+        // Spotlighted & verified accounts first; fallback to 200-seed local match if DB has no results
+        const cleanLower = clean.toLowerCase();
+        const finalAccounts =
+          accounts.length > 0
+            ? accounts
+            : getSeedPeopleDirectory()
+                .filter(
+                  (p) =>
+                    p.username.toLowerCase().includes(cleanLower) ||
+                    p.display_name.toLowerCase().includes(cleanLower) ||
+                    (p.county || '').toLowerCase().includes(cleanLower)
+                )
+                .slice(0, 25);
+
         seedProfileStyles(
-          accounts.map((a) => ({
+          finalAccounts.map((a) => ({
             id: a.id,
             ring_style: a.ring_style,
             custom_title: a.custom_title,
           }))
         );
 
-        // Spotlighted & verified accounts first
-        accounts.sort(
+        finalAccounts.sort(
           (a, b) =>
             Number(Boolean(b.is_spotlight)) - Number(Boolean(a.is_spotlight)) ||
             Number(Boolean(b.is_verified)) - Number(Boolean(a.is_verified))
         );
-        setAccountResults(accounts);
+        setAccountResults(finalAccounts);
 
         const tags = (!tagRes.error && Array.isArray(tagRes.data)
           ? (tagRes.data as Array<Record<string, unknown>>).map((r) => ({
@@ -232,7 +295,17 @@ export function Explore() {
         setTagResults(tags);
       } catch {
         if (!cancelled) {
-          setAccountResults([]);
+          const cleanLower = trimmed.replace(/^#|^@/, '').toLowerCase();
+          setAccountResults(
+            getSeedPeopleDirectory()
+              .filter(
+                (p) =>
+                  p.username.toLowerCase().includes(cleanLower) ||
+                  p.display_name.toLowerCase().includes(cleanLower) ||
+                  (p.county || '').toLowerCase().includes(cleanLower)
+              )
+              .slice(0, 25)
+          );
           setTagResults([]);
         }
       } finally {
@@ -687,6 +760,9 @@ export function Explore() {
               <div key={post.id} id={`explore-viewer-post-${idx}`}>
                 <PostCard
                   post={post}
+                  musicAttachment={musicMap[post.id] ?? null}
+                  onMusicUpdated={refreshPostMusic}
+                  onMusicRemoved={removePostMusicLocal}
                   onToggleLike={handleToggleLike}
                   onToggleSave={handleToggleSave}
                   onOpenComments={setActiveCommentsPost}

@@ -25,8 +25,9 @@ function sortInbox(items: ConversationInboxItem[]): ConversationInboxItem[] {
 
 export function useConversations() {
   const { user } = useAuth();
+  const userId = user?.id ?? null;
   const { showToast } = useToast();
-  const cacheKey = user ? `inbox_${user.id}` : '';
+  const cacheKey = userId ? `inbox_${userId}` : '';
   const initialCached = cacheKey
     ? getCached<ConversationInboxItem[]>(cacheKey, INBOX_CACHE_MAX_AGE)
     : null;
@@ -42,7 +43,7 @@ export function useConversations() {
 
   const fetchConversations = useCallback(
     async (isRefresh = false) => {
-      if (!user || !isSupabaseConfigured) {
+      if (!userId || !isSupabaseConfigured) {
         setConversations([]);
         setLoading(false);
         return;
@@ -59,7 +60,7 @@ export function useConversations() {
 
         const sorted = sortInbox((data ?? []) as ConversationInboxItem[]);
         setConversations(sorted);
-        setCached(`inbox_${user.id}`, sorted);
+        setCached(`inbox_${userId}`, sorted);
       } catch {
         setError((prev) => (hasDataRef.current ? prev : 'Could not load your chats right now.'));
       } finally {
@@ -67,28 +68,28 @@ export function useConversations() {
         setRefreshing(false);
       }
     },
-    [user]
+    [userId]
   );
 
   useEffect(() => {
-    if (!user) {
+    if (!userId) {
       setConversations([]);
       setLoading(false);
       return;
     }
-    const cached = getCached<ConversationInboxItem[]>(`inbox_${user.id}`, INBOX_CACHE_MAX_AGE);
+    const cached = getCached<ConversationInboxItem[]>(`inbox_${userId}`, INBOX_CACHE_MAX_AGE);
     if (cached) {
       setConversations(cached);
       setLoading(false);
-    } else {
+    } else if (!hasDataRef.current) {
       setLoading(true);
     }
     fetchConversations(false);
-  }, [fetchConversations, user]);
+  }, [fetchConversations, userId]);
 
   // Realtime refresh when any message arrives or local read/send occurs
   useEffect(() => {
-    if (!user || !isSupabaseConfigured) return;
+    if (!userId || !isSupabaseConfigured) return;
 
     const handleLocalRefresh = () => {
       fetchConversations(false);
@@ -97,7 +98,7 @@ export function useConversations() {
 
     const uniqueId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const channel = supabase
-      .channel(`inbox-messages-${user.id}-${uniqueId}`)
+      .channel(`inbox-messages-${userId}-${uniqueId}`)
       .on(
         'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'messages' },
@@ -118,7 +119,7 @@ export function useConversations() {
       window.removeEventListener('tc:inbox-refresh', handleLocalRefresh);
       supabase.removeChannel(channel);
     };
-  }, [fetchConversations, user]);
+  }, [fetchConversations, userId]);
 
   // Unread badge ignores muted chats
   const totalUnread = useMemo(

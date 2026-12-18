@@ -15,13 +15,89 @@ export interface CropParams {
   offsetY: number; // -1 to 1 normalized pan
 }
 
+const IMAGE_EXTENSIONS = new Set([
+  'jpg',
+  'jpeg',
+  'png',
+  'webp',
+  'gif',
+  'heic',
+  'heif',
+  'avif',
+  'bmp',
+]);
+
+const VIDEO_EXTENSIONS = new Set([
+  'mp4',
+  'm4v',
+  'webm',
+  'mov',
+  'qt',
+  '3gp',
+  'mkv',
+]);
+
+function getFileExt(name?: string): string {
+  if (!name) return '';
+  const idx = name.lastIndexOf('.');
+  return idx >= 0 ? name.slice(idx + 1).toLowerCase().trim() : '';
+}
+
+export function isImageFile(file: File): boolean {
+  const type = (file.type || '').toLowerCase();
+  if (type.startsWith('image/')) return true;
+  return IMAGE_EXTENSIONS.has(getFileExt(file.name));
+}
+
+export function isVideoFile(file: File): boolean {
+  const type = (file.type || '').toLowerCase();
+  if (type.startsWith('video/')) return true;
+  return VIDEO_EXTENSIONS.has(getFileExt(file.name));
+}
+
 export async function loadImageElement(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.onload = () => resolve(img);
+    img.onload = () => {
+      if (!img.naturalWidth || !img.naturalHeight) {
+        reject(new Error('Selected image appears empty or corrupted.'));
+        return;
+      }
+      resolve(img);
+    };
     img.onerror = () => reject(new Error('Could not read the selected image.'));
     img.src = src;
   });
+}
+
+export async function readFileAsObjectOrDataUrl(file: File): Promise<{
+  src: string;
+  revoke: () => void;
+}> {
+  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      await loadImageElement(objectUrl);
+      return {
+        src: objectUrl,
+        revoke: () => URL.revokeObjectURL(objectUrl),
+      };
+    } catch {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error('Could not read the selected image file.'));
+    reader.readAsDataURL(file);
+  });
+
+  return {
+    src: dataUrl,
+    revoke: () => {},
+  };
 }
 
 export async function cropAndCompressSquareAvatar(
@@ -389,31 +465,119 @@ export function getInitials(name?: string | null): string {
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
+export async function createFallbackVideoPoster(): Promise<{
+  blob: Blob;
+  previewUrl: string;
+}> {
+  const width = 540;
+  const height = 720;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not generate video poster.');
+  }
+
+  const grad = ctx.createLinearGradient(0, 0, width, height);
+  grad.addColorStop(0, '#1B1033');
+  grad.addColorStop(0.55, '#131320');
+  grad.addColorStop(1, '#261028');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, width, height);
+
+  // Subtle centered play icon
+  ctx.fillStyle = 'rgba(255,255,255,0.14)';
+  ctx.beginPath();
+  ctx.arc(width / 2, height / 2, 54, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.beginPath();
+  ctx.moveTo(width / 2 - 14, height / 2 - 22);
+  ctx.lineTo(width / 2 + 24, height / 2);
+  ctx.lineTo(width / 2 - 14, height / 2 + 22);
+  ctx.closePath();
+  ctx.fill();
+
+  const blob = await compressCanvasToBudget(canvas);
+  return {
+    blob,
+    previewUrl: URL.createObjectURL(blob),
+  };
+}
+
 export async function captureVideoThumbnail(
   file: File
 ): Promise<{ blob: Blob; previewUrl: string; duration: number }> {
   const objectUrl = URL.createObjectURL(file);
+  const video = document.createElement('video');
   try {
-    const video = document.createElement('video');
-    video.preload = 'metadata';
+    video.preload = 'auto';
     video.muted = true;
     video.playsInline = true;
     video.src = objectUrl;
+    if (typeof video.load === 'function') {
+      video.load();
+    }
 
     await new Promise<void>((resolve, reject) => {
-      video.onloadeddata = () => resolve();
-      video.onerror = () => reject(new Error('Could not read the selected video.'));
+      let settled = false;
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        video.onloadeddata = null;
+        video.oncanplay = null;
+        video.onloadedmetadata = null;
+        video.onerror = null;
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const timer = window.setTimeout(() => {
+        if (video.readyState >= 1 || Number.isFinite(video.duration)) {
+          done();
+        } else {
+          done(new Error('Video preview timed out.'));
+        }
+      }, 4500);
+
+      video.onloadeddata = () => done();
+      video.oncanplay = () => done();
+      video.onloadedmetadata = () => {
+        // Give the browser a brief moment for first frame; otherwise proceed with metadata
+        window.setTimeout(() => done(), 450);
+      };
+      video.onerror = () => done(new Error('Could not decode video preview.'));
     });
 
-    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+    const duration =
+      Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+
+    if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+      const fallback = await createFallbackVideoPoster();
+      return { ...fallback, duration };
+    }
 
     // Seek to 0.3s or midpoint if shorter to avoid black first frames
     const seekTime = duration > 0.6 ? 0.3 : Math.max(0, duration / 2);
     if (seekTime > 0) {
       await new Promise<void>((resolve) => {
-        video.onseeked = () => resolve();
-        video.currentTime = seekTime;
-        window.setTimeout(resolve, 600);
+        let seekDone = false;
+        const finishSeek = () => {
+          if (seekDone) return;
+          seekDone = true;
+          video.onseeked = null;
+          resolve();
+        };
+        video.onseeked = finishSeek;
+        try {
+          video.currentTime = seekTime;
+        } catch {
+          finishSeek();
+        }
+        window.setTimeout(finishSeek, 700);
       });
     }
 
@@ -428,25 +592,21 @@ export async function captureVideoThumbnail(
     canvas.height = targetH;
     const ctx = canvas.getContext('2d');
     if (!ctx) {
-      throw new Error('Video thumbnail capture is not supported.');
+      const fallback = await createFallbackVideoPoster();
+      return { ...fallback, duration };
     }
     ctx.fillStyle = '#0B0B12';
     ctx.fillRect(0, 0, targetW, targetH);
     ctx.drawImage(video, 0, 0, targetW, targetH);
 
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((res) => resolve(res), 'image/jpeg', 0.8)
-    );
-    if (!blob) {
-      throw new Error('Could not capture video thumbnail.');
-    }
-
+    const blob = await compressCanvasToBudget(canvas);
     return {
       blob,
       previewUrl: URL.createObjectURL(blob),
       duration,
     };
   } finally {
+    video.removeAttribute('src');
     URL.revokeObjectURL(objectUrl);
   }
 }

@@ -18,6 +18,7 @@ import { BottomNav } from '../components/BottomNav';
 import { GradientButton } from '../components/GradientButton';
 import { MobileShell } from '../components/MobileShell';
 import { NewChatSheet } from '../components/NewChatSheet';
+import { PushPermissionCard } from '../components/PushPermissionCard';
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { useAuth } from '../hooks/useAuth';
 import { useConversations } from '../hooks/useConversations';
@@ -233,6 +234,10 @@ export function Chats() {
                 onChange={(e) => setSearchText(e.target.value)}
                 className="w-full min-h-[42px] bg-transparent px-2.5 text-sm text-[#111118] dark:text-[#F5F5FA] placeholder:text-[#76768C] focus:outline-none"
               />
+            </div>
+
+            <div className="-mx-4">
+              <PushPermissionCard variant="banner" />
             </div>
 
             {loading ? (

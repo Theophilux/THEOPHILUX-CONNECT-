@@ -944,16 +944,23 @@ export function GuessFootballer() {
                       : 'border-white/12'
                 }`}
               >
-                {/* Top Card Header: Rating + Status */}
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <div className="flex h-14 w-14 flex-col items-center justify-center rounded-2xl bg-brand-gradient shadow-brand-glow">
-                      <span className="font-display text-xl font-black leading-none tabular-nums">
-                        {currentPlayer.overallRating}
-                      </span>
-                      <span className="text-[9px] font-bold uppercase tracking-wider text-white/85">
-                        OVR
-                      </span>
+                {/* Top Card Header: Rating + Player Portrait / Silhouette */}
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3.5">
+                    <div className="relative h-16 w-16 shrink-0 overflow-hidden rounded-2xl bg-gradient-to-tr from-[#7C3AED] to-[#EC4899] p-0.5 shadow-md">
+                      <div className="h-full w-full overflow-hidden rounded-[14px] bg-[#111118] flex items-center justify-center">
+                        <img
+                          src={`https://images.unsplash.com/photo-1508098682722-e99c43a406b2?w=300&h=300&fit=crop&q=80`}
+                          alt={currentPlayer.name}
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                          className="h-full w-full object-cover opacity-90 contrast-125"
+                        />
+                        <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent" />
+                        <span className="absolute bottom-1 right-1 rounded-md bg-black/60 px-1.5 py-0.5 font-display text-[9px] font-extrabold text-white tabular-nums backdrop-blur-xs">
+                          {currentPlayer.overallRating} OVR
+                        </span>
+                      </div>
                     </div>
 
                     <div>
@@ -973,7 +980,7 @@ export function GuessFootballer() {
                   </div>
 
                   {guessType !== 'position' && (
-                    <div className="rounded-xl border border-white/15 bg-white/8 px-3 py-1.5 text-center">
+                    <div className="rounded-xl border border-white/15 bg-white/8 px-3 py-1.5 text-center shrink-0">
                       <p className="font-display text-sm font-black">
                         {currentPlayer.position}
                       </p>

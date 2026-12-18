@@ -25,10 +25,11 @@ export function notifyNotificationsRefresh() {
 
 export function useNotifications() {
   const { user } = useAuth();
+  const userId = user?.id ?? null;
   const { showToast } = useToast();
 
-  const initialCached = user
-    ? getCached<NotificationItem[]>(`notifs_${user.id}`, NOTIF_CACHE_MAX_AGE)
+  const initialCached = userId
+    ? getCached<NotificationItem[]>(`notifs_${userId}`, NOTIF_CACHE_MAX_AGE)
     : null;
 
   const [notifications, setNotifications] = useState<NotificationItem[]>(
@@ -58,7 +59,7 @@ export function useNotifications() {
   }, []);
 
   const fetchNotifications = useCallback(async () => {
-    if (!user || !isSupabaseConfigured) {
+    if (!userId || !isSupabaseConfigured) {
       setLoading(false);
       return;
     }
@@ -80,7 +81,7 @@ export function useNotifications() {
       setNotifications(rows);
       setUnreadCount(rows.filter((n) => !n.is_read).length);
       setFollowRequestCount(reqList.length);
-      setCached(`notifs_${user.id}`, rows);
+      setCached(`notifs_${userId}`, rows);
       setError(null);
     } catch {
       if (!hasDataRef.current) {
@@ -89,36 +90,36 @@ export function useNotifications() {
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [userId]);
 
   useEffect(() => {
-    if (user) {
-      const cached = getCached<NotificationItem[]>(`notifs_${user.id}`, NOTIF_CACHE_MAX_AGE);
+    if (userId) {
+      const cached = getCached<NotificationItem[]>(`notifs_${userId}`, NOTIF_CACHE_MAX_AGE);
       if (cached) {
         setNotifications(cached);
         setUnreadCount(cached.filter((n) => !n.is_read).length);
         setLoading(false);
-      } else {
+      } else if (!hasDataRef.current) {
         setLoading(true);
       }
     }
     fetchNotifications();
-  }, [fetchNotifications, refreshTick, user]);
+  }, [fetchNotifications, refreshTick, userId]);
 
   // Realtime listener for notifications
   useEffect(() => {
-    if (!user || !isSupabaseConfigured) return;
+    if (!userId || !isSupabaseConfigured) return;
 
     const uniqueId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const channel = supabase
-      .channel(`notifications-rt-${user.id}-${uniqueId}`)
+      .channel(`notifications-rt-${userId}-${uniqueId}`)
       .on(
         'postgres_changes',
         {
           event: '*',
           schema: 'public',
           table: 'notifications',
-          filter: `user_id=eq.${user.id}`,
+          filter: `user_id=eq.${userId}`,
         },
         () => {
           fetchNotifications();
@@ -129,17 +130,17 @@ export function useNotifications() {
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [fetchNotifications, user]);
+  }, [fetchNotifications, userId]);
 
   const markAllRead = useCallback(async () => {
-    if (!user || !isSupabaseConfigured) return;
+    if (!userId || !isSupabaseConfigured) return;
     try {
       await supabase.rpc('mark_notifications_read');
       window.setTimeout(() => {
         setUnreadCount(0);
         setNotifications((prev) => {
           const updated = prev.map((n) => ({ ...n, is_read: true }));
-          setCached(`notifs_${user.id}`, updated);
+          setCached(`notifs_${userId}`, updated);
           return updated;
         });
         notifyNotificationsRefresh();
@@ -147,11 +148,11 @@ export function useNotifications() {
     } catch {
       // ignore non-blocking read sync failure
     }
-  }, [user]);
+  }, [userId]);
 
   const deleteNotification = useCallback(
     async (id: string) => {
-      if (!user || !isSupabaseConfigured) return;
+      if (!userId || !isSupabaseConfigured) return;
       const prevList = notifications;
       setNotifications((curr) => curr.filter((n) => n.id !== id));
       setUnreadCount((curr) => {
@@ -167,7 +168,7 @@ export function useNotifications() {
         showToast('Could not remove notification right now.', 'error');
       }
     },
-    [notifications, showToast, user]
+    [notifications, showToast, userId]
   );
 
   const toggleFollowBack = useCallback(

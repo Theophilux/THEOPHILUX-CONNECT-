@@ -13,6 +13,7 @@ import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 import { seedProfileStyles, useProfileStyle } from '../hooks/useProfileStyles';
 import { useToast } from '../hooks/useToast';
+import { getSeedCommentsForPost } from '../lib/seedUsers200';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { formatTimeAgo } from '../lib/timeUtils';
 import type { FeedPost, PostComment } from '../lib/types';
@@ -102,7 +103,12 @@ export function CommentsSheet({
   const postId = post?.id ?? null;
 
   const fetchComments = useCallback(async () => {
-    if (!postId || !isSupabaseConfigured) {
+    if (!postId) {
+      setLoading(false);
+      return;
+    }
+    if (!isSupabaseConfigured) {
+      setComments(getSeedCommentsForPost(postId));
       setLoading(false);
       return;
     }
@@ -148,17 +154,24 @@ export function CommentsSheet({
         }
       }
 
-      setComments(rows);
+      const finalComments =
+        rows.length > 0 ? rows : postId.startsWith('b0000000-') ? getSeedCommentsForPost(postId) : [];
+      setComments(finalComments);
 
       // Auto-expand parent thread if deep-linking to a reply
       if (highlightCommentId) {
-        const target = rows.find((c) => c.id === highlightCommentId);
+        const target = finalComments.find((c) => c.id === highlightCommentId);
         if (target?.parent_id) {
           setExpandedReplies((prev) => ({ ...prev, [target.parent_id!]: true }));
         }
       }
     } catch {
-      setError('Could not load comments right now.');
+      const seedRows = postId.startsWith('b0000000-') ? getSeedCommentsForPost(postId) : [];
+      if (seedRows.length > 0) {
+        setComments(seedRows);
+      } else {
+        setError('Could not load comments right now.');
+      }
     } finally {
       setLoading(false);
     }
@@ -277,11 +290,33 @@ export function CommentsSheet({
 
     setSending(true);
     try {
+      let {
+        data: { session },
+        error: sessionErr,
+      } = await supabase.auth.getSession();
+
+      const expiresSoon =
+        typeof session?.expires_at === 'number' &&
+        session.expires_at * 1000 <= Date.now() + 90_000;
+
+      if (sessionErr || !session?.user || expiresSoon) {
+        const refreshed = await supabase.auth.refreshSession();
+        if (!refreshed.error && refreshed.data.session?.user) {
+          session = refreshed.data.session;
+          sessionErr = null;
+        }
+      }
+
+      if (sessionErr || !session?.user) {
+        showToast('Please log in again to comment.', 'error');
+        return;
+      }
+
       const { data, error: insertErr } = await supabase
         .from('comments')
         .insert({
           post_id: post.id,
-          user_id: user.id,
+          user_id: session.user.id,
           parent_id: replyTarget?.parentId ?? null,
           body: trimmed,
         })
@@ -318,8 +353,18 @@ export function CommentsSheet({
       }
       setBody('');
       setReplyTarget(null);
-    } catch {
-      showToast('Could not post your comment right now.', 'error');
+    } catch (err) {
+      console.error('COMMENT_ERROR', err);
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code ?? '')
+          : '';
+      showToast(
+        code === '42501'
+          ? 'Could not post comment right now. Please try again shortly.'
+          : 'Could not post your comment right now.',
+        'error'
+      );
     } finally {
       setSending(false);
     }

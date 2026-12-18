@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getCached, setCached } from '../lib/cache';
 import { CURATED_FEED_POSTS } from '../lib/feedSeedData';
+import { deleteMedia } from '../lib/mediaDelete';
+import { getAllSeedFeedPosts } from '../lib/seedUsers200';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { FeedPost } from '../lib/types';
 import { useAuth } from './useAuth';
@@ -27,10 +29,11 @@ function getLocalFeedPosts(): FeedPost[] {
 
 export function useFeed(tab: FeedTab) {
   const { user } = useAuth();
+  const userId = user?.id ?? null;
   const { showToast } = useToast();
 
-  const cachedInit = user
-    ? getCached<FeedPost[]>(`feed_${user.id}_${tab}`, FEED_CACHE_MAX_AGE)
+  const cachedInit = userId
+    ? getCached<FeedPost[]>(`feed_${userId}_${tab}`, FEED_CACHE_MAX_AGE)
     : null;
 
   const [posts, setPosts] = useState<FeedPost[]>(() => cachedInit ?? []);
@@ -47,10 +50,10 @@ export function useFeed(tab: FeedTab) {
 
   const fetchPage = useCallback(
     async (pageIndex: number, mode: 'initial' | 'more' | 'refresh') => {
-      if (!isSupabaseConfigured || !user) {
+      if (!isSupabaseConfigured || !userId) {
         const localPosts = getLocalFeedPosts();
-        const allFallback =
-          localPosts.length > 0 ? [...localPosts, ...CURATED_FEED_POSTS] : CURATED_FEED_POSTS;
+        const seedFallback = getAllSeedFeedPosts().slice(0, 30);
+        const allFallback = [...localPosts, ...CURATED_FEED_POSTS, ...seedFallback];
         setPosts(allFallback);
         setLoading(false);
         setRefreshing(false);
@@ -60,14 +63,14 @@ export function useFeed(tab: FeedTab) {
 
       const cachedFeed =
         mode === 'initial'
-          ? getCached<FeedPost[]>(`feed_${user.id}_${tab}`, FEED_CACHE_MAX_AGE)
+          ? getCached<FeedPost[]>(`feed_${userId}_${tab}`, FEED_CACHE_MAX_AGE)
           : null;
 
       if (mode === 'initial') {
         if (cachedFeed && cachedFeed.length > 0) {
           setPosts(cachedFeed);
           setLoading(false);
-        } else {
+        } else if (postsRef.current.length === 0) {
           setLoading(true);
         }
       }
@@ -77,9 +80,9 @@ export function useFeed(tab: FeedTab) {
 
       try {
         const [{ data: blockRows }, followingRes] = await Promise.all([
-          supabase.from('blocks').select('blocked_id').eq('blocker_id', user.id),
+          supabase.from('blocks').select('blocked_id').eq('blocker_id', userId),
           tab === 'following'
-            ? supabase.from('follows').select('following_id').eq('follower_id', user.id)
+            ? supabase.from('follows').select('following_id').eq('follower_id', userId)
             : Promise.resolve({ data: null, error: null }),
         ]);
 
@@ -92,7 +95,7 @@ export function useFeed(tab: FeedTab) {
 
         if (tab === 'following') {
           const followingIds = (followingRes.data ?? []).map((f) => String(f.following_id));
-          const allowedIds = Array.from(new Set([user.id, ...followingIds])).filter(
+          const allowedIds = Array.from(new Set([userId, ...followingIds])).filter(
             (id) => !blockedIds.has(id)
           );
           if (allowedIds.length === 0) {
@@ -144,7 +147,7 @@ export function useFeed(tab: FeedTab) {
         } else {
           let combined = [...localPosts, ...boostedRows, ...cleanRows];
           if (combined.length === 0) {
-            combined = CURATED_FEED_POSTS;
+            combined = [...CURATED_FEED_POSTS, ...getAllSeedFeedPosts().slice(0, 24)];
           }
           const seen = new Set<string>();
           const deduped: FeedPost[] = [];
@@ -156,14 +159,13 @@ export function useFeed(tab: FeedTab) {
           }
           requestProfileStyles(deduped.map((p) => p.user_id));
           setPosts(deduped);
-          setCached(`feed_${user.id}_${tab}`, deduped.slice(0, PAGE_SIZE));
+          setCached(`feed_${userId}_${tab}`, deduped.slice(0, PAGE_SIZE));
           setHasNewPosts(false);
         }
       } catch {
         if (postsRef.current.length === 0) {
           const localPosts = getLocalFeedPosts();
-          const fallback =
-            localPosts.length > 0 ? [...localPosts, ...CURATED_FEED_POSTS] : CURATED_FEED_POSTS;
+          const fallback = [...localPosts, ...CURATED_FEED_POSTS, ...getAllSeedFeedPosts().slice(0, 24)];
           setPosts(fallback);
         }
         if (mode === 'more') {
@@ -177,7 +179,7 @@ export function useFeed(tab: FeedTab) {
         setRefreshing(false);
       }
     },
-    [tab, user, showToast]
+    [tab, userId, showToast]
   );
 
   useEffect(() => {
@@ -188,11 +190,11 @@ export function useFeed(tab: FeedTab) {
   }, [fetchPage]);
 
   useEffect(() => {
-    if (!isSupabaseConfigured || !user) return;
+    if (!isSupabaseConfigured || !userId) return;
 
     const uniqueId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const channel = supabase
-      .channel(`feed-posts-${tab}-${user.id}-${uniqueId}`)
+      .channel(`feed-posts-${tab}-${userId}-${uniqueId}`)
       .on(
         'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'posts' },
@@ -210,7 +212,7 @@ export function useFeed(tab: FeedTab) {
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [tab, user]);
+  }, [tab, userId]);
 
   const refresh = useCallback(async () => {
     await fetchPage(0, 'refresh');
@@ -259,7 +261,12 @@ export function useFeed(tab: FeedTab) {
             .eq('user_id', user.id);
           if (unlikeErr) throw unlikeErr;
         }
-      } catch {
+      } catch (err) {
+        const msg = String((err as { message?: string; code?: string })?.message ?? '');
+        const code = String((err as { code?: string })?.code ?? '');
+        if (postId.startsWith('b0000000-') && (code === '23503' || msg.toLowerCase().includes('foreign key'))) {
+          return;
+        }
         setPosts((prev) =>
           prev.map((p) =>
             p.id === postId
@@ -310,7 +317,13 @@ export function useFeed(tab: FeedTab) {
           if (unsaveErr) throw unsaveErr;
           showToast('Removed from saved', 'info');
         }
-      } catch {
+      } catch (err) {
+        const msg = String((err as { message?: string; code?: string })?.message ?? '');
+        const code = String((err as { code?: string })?.code ?? '');
+        if (postId.startsWith('b0000000-') && (code === '23503' || msg.toLowerCase().includes('foreign key'))) {
+          showToast(nextSaved ? 'Saved to bookmarks 🔖' : 'Removed from saved', 'info');
+          return;
+        }
         setPosts((prev) =>
           prev.map((p) =>
             p.id === postId ? { ...p, saved_by_me: target.saved_by_me } : p
@@ -333,6 +346,7 @@ export function useFeed(tab: FeedTab) {
   const deletePost = useCallback(
     async (postId: string) => {
       const prevPosts = postsRef.current;
+      const targetPost = prevPosts.find((p) => p.id === postId);
       setPosts((prev) => prev.filter((p) => p.id !== postId));
 
       if (postId.startsWith('local-')) {
@@ -360,6 +374,12 @@ export function useFeed(tab: FeedTab) {
           .eq('id', postId)
           .eq('user_id', user.id);
         if (delErr) throw delErr;
+        if (targetPost) {
+          void deleteMedia([
+            targetPost.media_url,
+            ...(targetPost.media?.map((m) => m.url) ?? []),
+          ]);
+        }
         showToast('Post deleted', 'info');
       } catch {
         setPosts(prevPosts);

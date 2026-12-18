@@ -17,6 +17,7 @@ import {
 } from '../hooks/useFollow';
 import { seedProfileStyles } from '../hooks/useProfileStyles';
 import { useToast } from '../hooks/useToast';
+import { getSeedPeopleDirectory } from '../lib/seedUsers200';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { FollowRelationStatus, PeopleDirectoryItem, RingStyle } from '../lib/types';
 
@@ -30,6 +31,7 @@ function normalizeRingStyle(val: unknown): RingStyle | null {
 export function People() {
   const navigate = useNavigate();
   const { user } = useAuth();
+  const userId = user?.id ?? null;
   const { showToast } = useToast();
 
   const [people, setPeople] = useState<PeopleDirectoryItem[]>([]);
@@ -41,7 +43,15 @@ export function People() {
 
   const loadPeople = useCallback(async () => {
     if (!isSupabaseConfigured) {
-      setPeople([]);
+      const seed = getSeedPeopleDirectory();
+      seedProfileStyles(
+        seed.map((p) => ({
+          id: p.id,
+          ring_style: p.ring_style,
+          custom_title: p.custom_title,
+        }))
+      );
+      setPeople(seed);
       setLoading(false);
       return;
     }
@@ -51,8 +61,8 @@ export function People() {
     try {
       const [dirRes, followsRes] = await Promise.all([
         supabase.rpc('people_directory'),
-        user
-          ? supabase.from('follows').select('following_id').eq('follower_id', user.id)
+        userId
+          ? supabase.from('follows').select('following_id').eq('follower_id', userId)
           : Promise.resolve({ data: [] }),
       ]);
 
@@ -65,7 +75,7 @@ export function People() {
           .from('profiles')
           .select('id, username, display_name, avatar_url, county, xp, is_verified, ring_style, custom_title')
           .order('xp', { ascending: false })
-          .limit(60);
+          .limit(250);
         if (retry.error) throw retry.error;
         rows = (retry.data ?? []) as Array<Record<string, unknown>>;
       }
@@ -95,10 +105,12 @@ export function People() {
             is_spotlight: Boolean(r.is_spotlight),
           } as PeopleDirectoryItem;
         })
-        .filter((p): p is PeopleDirectoryItem => Boolean(p && p.id !== user?.id));
+        .filter((p): p is PeopleDirectoryItem => Boolean(p && p.id !== userId));
+
+      const finalPeople = mapped.length > 0 ? mapped : getSeedPeopleDirectory();
 
       seedProfileStyles(
-        mapped.map((p) => ({
+        finalPeople.map((p) => ({
           id: p.id,
           ring_style: p.ring_style,
           custom_title: p.custom_title,
@@ -106,13 +118,15 @@ export function People() {
       );
 
       setFollowStateMap(fState);
-      setPeople(mapped);
+      setPeople(finalPeople);
     } catch {
-      setError('Could not load people directory right now.');
+      const seed = getSeedPeopleDirectory();
+      setPeople(seed);
+      setError(null);
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [userId]);
 
   useEffect(() => {
     void loadPeople();

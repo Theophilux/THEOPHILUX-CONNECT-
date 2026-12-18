@@ -1,6 +1,6 @@
 import { ArrowLeft, Lock, MessageCircle, Plus, Shield, Users } from 'lucide-react';
 import { AnimatePresence } from 'motion/react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { Avatar } from '../components/Avatar';
 import { BottomNav } from '../components/BottomNav';
@@ -9,7 +9,10 @@ import { GradientButton } from '../components/GradientButton';
 import { MobileShell } from '../components/MobileShell';
 import { PostCard } from '../components/PostCard';
 import { useAuth } from '../hooks/useAuth';
+import { usePostMusicMap } from '../hooks/useContentMusic';
 import { useToast } from '../hooks/useToast';
+import { deleteMedia } from '../lib/mediaDelete';
+import { getSeedClasses, getSeedClassMembers, getSeedClassPosts } from '../lib/seedUsers200';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { ClassItem, ClassMemberItem, FeedPost } from '../lib/types';
 
@@ -30,9 +33,21 @@ export function ClassPage() {
   const [error, setError] = useState<string | null>(null);
   const [membershipBusy, setMembershipBusy] = useState(false);
   const [activeCommentsPost, setActiveCommentsPost] = useState<FeedPost | null>(null);
+  const classPostIds = useMemo(() => posts.map((p) => p.id), [posts]);
+  const { musicMap, refreshPostMusic, removePostMusicLocal } = usePostMusicMap(classPostIds);
 
   const loadClassData = useCallback(async () => {
+    const loadSeedClass = () => {
+      const found = getSeedClasses().find((c) => c.id === classId);
+      if (!found) return false;
+      setCls(found);
+      setMembers(getSeedClassMembers(classId));
+      setPosts(getSeedClassPosts(classId));
+      return true;
+    };
+
     if (!classId || !user || !isSupabaseConfigured) {
+      if (classId) loadSeedClass();
       setLoading(false);
       return;
     }
@@ -61,7 +76,9 @@ export function ClassPage() {
 
       if (classRes.error) throw classRes.error;
       if (!classRes.data) {
-        setError('This class could not be found.');
+        if (!loadSeedClass()) {
+          setError('This class could not be found.');
+        }
         return;
       }
 
@@ -97,7 +114,9 @@ export function ClassPage() {
         is_member: isMember,
       });
     } catch {
-      setError('Could not load this class right now.');
+      if (!loadSeedClass()) {
+        setError('Could not load this class right now.');
+      }
     } finally {
       setLoading(false);
     }
@@ -182,6 +201,7 @@ export function ClassPage() {
   const handleDeletePost = async (postId: string) => {
     if (!user || !isSupabaseConfigured) return;
     const prev = posts;
+    const targetPost = prev.find((p) => p.id === postId);
     setPosts((curr) => curr.filter((p) => p.id !== postId));
     try {
       const { error: delErr } = await supabase
@@ -190,6 +210,12 @@ export function ClassPage() {
         .eq('id', postId)
         .eq('user_id', user.id);
       if (delErr) throw delErr;
+      if (targetPost) {
+        void deleteMedia([
+          targetPost.media_url,
+          ...(targetPost.media?.map((m) => m.url) ?? []),
+        ]);
+      }
       showToast('Post deleted', 'info');
     } catch {
       setPosts(prev);
@@ -339,6 +365,9 @@ export function ClassPage() {
                     <PostCard
                       key={p.id}
                       post={p}
+                      musicAttachment={musicMap[p.id] ?? null}
+                      onMusicUpdated={refreshPostMusic}
+                      onMusicRemoved={removePostMusicLocal}
                       onToggleLike={handlePostToggleLike}
                       onOpenComments={setActiveCommentsPost}
                       onDeletePost={handleDeletePost}

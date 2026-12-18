@@ -1,3 +1,5 @@
+import { compressCanvasToBudget, loadImageElement, readFileAsObjectOrDataUrl } from './imageUtils';
+import { uploadMedia } from './mediaUpload';
 import { isSupabaseConfigured, supabase } from './supabase';
 import type {
   CaptionAdminDashboardData,
@@ -307,47 +309,29 @@ export async function manageCaptionAdmin(params: {
 }
 
 export async function uploadCaptionChallengeImage(
-  userId: string,
+  _userId: string,
   file: File
 ): Promise<string> {
   assertConfigured();
-  const reader = new FileReader();
-  const dataUrl = await new Promise<string>((resolve, reject) => {
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error('Failed to read image'));
-    reader.readAsDataURL(file);
-  });
+  const { src, revoke } = await readFileAsObjectOrDataUrl(file);
+  try {
+    const img = await loadImageElement(src);
 
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error('Invalid image file'));
-    el.src = dataUrl;
-  });
+    const maxDim = 1280;
+    const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
+    const width = Math.max(1, Math.round(img.naturalWidth * scale));
+    const height = Math.max(1, Math.round(img.naturalHeight * scale));
 
-  const maxDim = 1280;
-  const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
-  const width = Math.max(1, Math.round(img.naturalWidth * scale));
-  const height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas unavailable');
+    ctx.drawImage(img, 0, 0, width, height);
 
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas unavailable');
-  ctx.drawImage(img, 0, 0, width, height);
-
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.85)
-  );
-  if (!blob) throw new Error('Could not process image');
-
-  const path = `${userId}/caption-this/${Date.now()}.jpg`;
-  const { error: uploadErr } = await supabase.storage
-    .from('posts')
-    .upload(path, blob, { upsert: false, contentType: 'image/jpeg' });
-  if (uploadErr) throw uploadErr;
-
-  const { data: urlData } = supabase.storage.from('posts').getPublicUrl(path);
-  return urlData.publicUrl;
+    const blob = await compressCanvasToBudget(canvas);
+    return uploadMedia(blob, 'post_media', undefined, { fileName: 'caption-challenge.jpg' });
+  } finally {
+    revoke();
+  }
 }

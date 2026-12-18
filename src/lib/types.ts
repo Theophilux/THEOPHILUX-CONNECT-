@@ -111,7 +111,11 @@ export type NotificationType =
   | 'dare_submitted'
   | 'dare_approved'
   | 'dare_rejected'
-  | 'dare_verify';
+  | 'dare_verify'
+  | 'message'
+  | 'dating_match'
+  | 'tournament'
+  | 'broadcast';
 
 export type FollowRelationStatus = 'none' | 'following' | 'requested';
 
@@ -133,11 +137,15 @@ export interface AdminStats {
   total_users: number;
   active_today: number;
   posts_today: number;
+  total_posts?: number;
+  active_stories?: number;
+  total_classes?: number;
   dares_completed: number;
   open_reports: number;
   new_signups_week: number;
   active_dating_profiles: number;
   total_xp: number;
+  total_gems?: number;
 }
 
 export interface AdminReport {
@@ -165,12 +173,67 @@ export interface AdminUserSearchResult {
   avatar_url: string | null;
   county: string | null;
   xp: number;
+  gems?: number;
+  email?: string | null;
+  ring_style?: RingStyle | null;
   is_verified: boolean;
   is_banned: boolean;
   is_private: boolean;
   bio: string | null;
   custom_title: string | null;
   created_at: string;
+}
+
+export interface AdminPostItem {
+  id: string;
+  user_id: string;
+  username: string;
+  display_name: string;
+  avatar_url: string | null;
+  media_url: string;
+  caption: string | null;
+  is_reel: boolean;
+  pinned: boolean;
+  comments_off: boolean;
+  is_boosted: boolean;
+  likes_count: number;
+  comments_count: number;
+  created_at: string;
+}
+
+export interface AdminStoryItem {
+  id: string;
+  user_id: string;
+  username: string;
+  display_name: string;
+  avatar_url: string | null;
+  media_url: string;
+  caption: string | null;
+  audience: StoryAudience | string;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface AdminClassItem {
+  id: string;
+  name: string;
+  description: string | null;
+  cover_url: string | null;
+  created_by: string;
+  creator_username: string | null;
+  member_count: number;
+  created_at: string;
+}
+
+export interface AdminChallengeItem {
+  id: string;
+  title: string;
+  description: string;
+  category: string;
+  difficulty: number;
+  xp: number;
+  adult_only: boolean;
+  completions_count: number;
 }
 
 export interface AdminLogEntry {
@@ -211,6 +274,9 @@ export interface UserSettings {
   notify_follows: boolean;
   notify_mentions: boolean;
   notify_dares: boolean;
+  notify_messages?: boolean;
+  notify_matches?: boolean;
+  notify_tournaments?: boolean;
   show_activity_status: boolean;
 }
 

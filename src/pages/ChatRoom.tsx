@@ -12,6 +12,7 @@ import {
   Send,
   ShieldCheck,
   Smile,
+  Sparkles,
   User as UserIcon,
   Users,
   X,
@@ -36,6 +37,7 @@ import { ReplyPreview } from '../components/chat/ReplyPreview';
 import { TypingIndicator } from '../components/chat/TypingIndicator';
 import { VoiceRecorder } from '../components/chat/VoiceRecorder';
 import { DateDareSheet } from '../components/DateDareSheet';
+import { DatingIcebreakerSheet } from '../components/DatingIcebreakerSheet';
 import { GradientButton } from '../components/GradientButton';
 import { GroupInfoSheet } from '../components/GroupInfoSheet';
 import { MobileShell } from '../components/MobileShell';
@@ -45,10 +47,12 @@ import { notifyInboxRefresh } from '../hooks/useConversations';
 import { useMessages } from '../hooks/useMessages';
 import { usePresence } from '../hooks/usePresence';
 import { seedProfileStyles, useProfileStyle } from '../hooks/useProfileStyles';
+import { isFounderIdentity, useSuperProgress } from '../hooks/useSuperPerks';
+import { getSuperPerkById } from '../lib/superPerks';
 import { useToast } from '../hooks/useToast';
 import { useTyping } from '../hooks/useTyping';
 import { DATING_REPORT_REASONS, getIntentLabel } from '../lib/datingConstants';
-import { compressChatImage } from '../lib/imageUtils';
+import { compressChatImage, isImageFile, readFileAsObjectOrDataUrl } from '../lib/imageUtils';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { formatDateSeparator, getDayKey } from '../lib/timeUtils';
 import type {
@@ -81,8 +85,12 @@ const QUICK_EMOJIS = [
 export function ChatRoom() {
   const { conversationId = '' } = useParams<{ conversationId: string }>();
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, isOwner } = useAuth();
   const { showToast } = useToast();
+  const mySuperProgress = useSuperProgress(user?.id, {
+    isFounder: isFounderIdentity({ email: user?.email, isOwner }),
+  });
+  const activeChatTheme = getSuperPerkById(mySuperProgress?.active_chat_theme);
 
   const [isGroup, setIsGroup] = useState(false);
   const [title, setTitle] = useState('Chat');
@@ -119,6 +127,7 @@ export function ChatRoom() {
   const [datingMatch, setDatingMatch] = useState<DatingMatch | null>(null);
   const [datingMenuOpen, setDatingMenuOpen] = useState(false);
   const [dateDareOpen, setDateDareOpen] = useState(false);
+  const [icebreakerOpen, setIcebreakerOpen] = useState(false);
   const [matchProfileModal, setMatchProfileModal] = useState<DatingCandidate | null>(null);
   const [loadingMatchProfile, setLoadingMatchProfile] = useState(false);
   const [confirmWhatsappOpen, setConfirmWhatsappOpen] = useState(false);
@@ -521,24 +530,24 @@ export function ChatRoom() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
+    if (!isImageFile(file)) {
       showToast('Pick a JPG, PNG, or WebP image.', 'error');
       return;
     }
 
     try {
-      const reader = new FileReader();
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(new Error('Read error'));
-        reader.readAsDataURL(file);
-      });
-      const { blob, previewUrl } = await compressChatImage(dataUrl);
-      const replyId = replyingTo?.id ?? null;
-      setReplyingTo(null);
-      isNearBottomRef.current = true;
-      await sendMessage({ mediaBlob: blob, localPreviewUrl: previewUrl, replyTo: replyId });
-    } catch {
+      const { src, revoke } = await readFileAsObjectOrDataUrl(file);
+      try {
+        const { blob, previewUrl } = await compressChatImage(src);
+        const replyId = replyingTo?.id ?? null;
+        setReplyingTo(null);
+        isNearBottomRef.current = true;
+        await sendMessage({ mediaBlob: blob, localPreviewUrl: previewUrl, replyTo: replyId });
+      } finally {
+        revoke();
+      }
+    } catch (err) {
+      console.error('UPLOAD_ERROR', err);
       showToast('Could not send that photo. Try another one.', 'error');
     }
   };
@@ -816,12 +825,23 @@ export function ChatRoom() {
                       type="button"
                       onClick={() => {
                         setDatingMenuOpen(false);
+                        setIcebreakerOpen(true);
+                      }}
+                      className="flex min-h-[44px] w-full items-center gap-2.5 px-4 text-sm font-semibold hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
+                    >
+                      <Sparkles size={16} className="text-[#EC4899]" />
+                      <span>Play Icebreaker Game</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDatingMenuOpen(false);
                         setDateDareOpen(true);
                       }}
                       className="flex min-h-[44px] w-full items-center gap-2.5 px-4 text-sm font-semibold hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
                     >
                       <Dices size={16} className="text-[#EC4899]" />
-                      <span>🎲 Send a Date Dare</span>
+                      <span>Send a Date Dare</span>
                     </button>
                     <button
                       type="button"
@@ -877,7 +897,9 @@ export function ChatRoom() {
         <div
           ref={scrollContainerRef}
           onScroll={handleScroll}
-          className="relative flex-1 overflow-y-auto px-3.5 py-4 space-y-2"
+          className={`relative flex-1 overflow-y-auto px-3.5 py-4 space-y-2 transition-colors ${
+            activeChatTheme?.containerClass ?? ''
+          }`}
         >
           {loadingOlder && (
             <div className="flex justify-center py-2">
@@ -904,11 +926,23 @@ export function ChatRoom() {
               </GradientButton>
             </div>
           ) : messages.length === 0 ? (
-            <div className="my-16 text-center space-y-1.5">
-              <p className="font-display text-base font-bold">Start the convo 👋</p>
-              <p className="text-xs text-[#76768C] dark:text-[#9898B0]">
-                Send a message, voice note, or drop a photo below.
-              </p>
+            <div className="my-14 text-center space-y-3">
+              <div className="space-y-1">
+                <p className="font-display text-base font-bold">Start the convo 👋</p>
+                <p className="text-xs text-[#76768C] dark:text-[#9898B0]">
+                  Send a message, voice note, or drop a photo below.
+                </p>
+              </div>
+              {datingMatch && (
+                <button
+                  type="button"
+                  onClick={() => setIcebreakerOpen(true)}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-brand-gradient px-4 text-xs font-bold text-white shadow-sm cursor-pointer"
+                >
+                  <Sparkles size={14} />
+                  <span>Play an Icebreaker Game</span>
+                </button>
+              )}
             </div>
           ) : (
             messages.map((msg, idx) => {
@@ -1004,6 +1038,8 @@ export function ChatRoom() {
                     onOpenActions={setActionTargetMsg}
                     onToggleReaction={toggleReaction}
                     onJumpToMessage={handleJumpToMessage}
+                    bubbleMineClass={activeChatTheme?.bubbleMineClass}
+                    bubbleOtherClass={activeChatTheme?.bubbleOtherClass}
                   />
                 </div>
               );
@@ -1286,7 +1322,7 @@ export function ChatRoom() {
         </div>
       )}
 
-      {/* Date Dare Sheet */}
+      {/* Date Dare & Icebreaker Sheets */}
       <AnimatePresence>
         {dateDareOpen && datingMatch && (
           <DateDareSheet
@@ -1297,6 +1333,16 @@ export function ChatRoom() {
               await sendMessage({ body: text });
             }}
             onClose={() => setDateDareOpen(false)}
+          />
+        )}
+        {icebreakerOpen && datingMatch && (
+          <DatingIcebreakerSheet
+            matchName={datingMatch.display_name}
+            onSendChatText={async (text) => {
+              isNearBottomRef.current = true;
+              await sendMessage({ body: text });
+            }}
+            onClose={() => setIcebreakerOpen(false)}
           />
         )}
       </AnimatePresence>

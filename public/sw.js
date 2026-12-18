@@ -1,4 +1,9 @@
-const CACHE_NAME = 'tc-shell-v2';
+const CACHE_NAME = 'tc-shell-v3';
+const PUSH_ONLY_MODE =
+  typeof self !== 'undefined' &&
+  self.location &&
+  self.location.search &&
+  self.location.search.includes('mode=push');
 
 const OFFLINE_HTML = `<!doctype html>
 <html lang="en">
@@ -50,11 +55,23 @@ const OFFLINE_HTML = `<!doctype html>
 </html>`;
 
 self.addEventListener('install', (event) => {
+  if (PUSH_ONLY_MODE) {
+    event.waitUntil(self.skipWaiting());
+    return;
+  }
   event.waitUntil(
     caches
       .open(CACHE_NAME)
       .then((cache) =>
-        cache.addAll(['/', '/index.html', '/manifest.webmanifest', '/icons/icon-192.png']).catch(() => {})
+        cache
+          .addAll([
+            '/',
+            '/index.html',
+            '/manifest.webmanifest',
+            '/icons/icon-192.png',
+            '/icons/badge-72.png',
+          ])
+          .catch(() => {})
       )
   );
 });
@@ -66,6 +83,10 @@ self.addEventListener('message', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
+  if (PUSH_ONLY_MODE) {
+    event.waitUntil(self.clients.claim());
+    return;
+  }
   event.waitUntil(
     caches
       .keys()
@@ -76,7 +97,133 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+// ============================================================================
+// REAL BACKGROUND WEB PUSH NOTIFICATIONS
+// Fires even when the user has closed the tab / minimized the app!
+// ============================================================================
+self.addEventListener('push', (event) => {
+  let payload = {};
+  if (event.data) {
+    try {
+      payload = event.data.json();
+    } catch {
+      payload = { body: event.data.text() };
+    }
+  }
+
+  const title = payload.title || 'Theophilux Connect';
+  const body = payload.body || 'You have a new notification.';
+  const rawUrl = typeof payload.url === 'string' && payload.url.length > 0 ? payload.url : '/notifications';
+  const tag = payload.tag || 'tc-general';
+  const icon = payload.icon || '/icons/icon-192.png';
+  const badge = payload.badge || '/icons/badge-72.png';
+  const image = typeof payload.image === 'string' && payload.image.startsWith('http') ? payload.image : undefined;
+
+  const options = {
+    body,
+    icon,
+    badge,
+    tag,
+    renotify: true,
+    vibrate: [140, 60, 140],
+    timestamp: payload.timestamp || Date.now(),
+    data: {
+      url: rawUrl,
+      type: payload.type || 'general',
+    },
+    ...(image ? { image } : {}),
+  };
+
+  event.waitUntil(
+    (async () => {
+      // Optionally skip duplicate OS popups only when the user is actively viewing that exact chat room
+      const clientList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      const activeChatMatch =
+        payload.type === 'message' &&
+        clientList.some((c) => {
+          if (!c.focused || c.visibilityState !== 'visible') return false;
+          try {
+            const clientHash = new URL(c.url).hash || '';
+            return rawUrl && clientHash.includes(rawUrl.replace(/^#/, ''));
+          } catch {
+            return false;
+          }
+        });
+
+      if (activeChatMatch) {
+        return;
+      }
+
+      // Update app-icon unread badge where supported (Android Chrome, Edge, desktop PWA)
+      if (self.navigator && typeof self.navigator.setAppBadge === 'function' && typeof payload.badgeCount === 'number') {
+        try {
+          if (payload.badgeCount > 0) {
+            await self.navigator.setAppBadge(payload.badgeCount);
+          } else {
+            await self.navigator.clearAppBadge();
+          }
+        } catch {
+          // ignore unsupported badge errors
+        }
+      }
+
+      await self.registration.showNotification(title, options);
+    })()
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+
+  const rawTarget = (event.notification.data && event.notification.data.url) || '/notifications';
+  // This app uses HashRouter, so route links open cleanly at /#/...
+  const normalizedPath = rawTarget.startsWith('http')
+    ? rawTarget
+    : rawTarget.startsWith('/#/')
+      ? rawTarget
+      : `/#${rawTarget.startsWith('/') ? rawTarget : `/${rawTarget}`}`;
+
+  const fullUrl = new URL(normalizedPath, self.location.origin).href;
+
+  event.waitUntil(
+    (async () => {
+      const clientsList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      for (const client of clientsList) {
+        try {
+          if (new URL(client.url).origin === self.location.origin && 'focus' in client) {
+            await client.focus();
+            if ('navigate' in client) {
+              await client.navigate(fullUrl);
+            } else {
+              client.postMessage({ type: 'tc:open-route', url: rawTarget });
+            }
+            return;
+          }
+        } catch {
+          // try next client
+        }
+      }
+      if (self.clients.openWindow) {
+        await self.clients.openWindow(fullUrl);
+      }
+    })()
+  );
+});
+
+// Tell any open tab to refresh its push subscription if the browser rotated keys
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        client.postMessage({ type: 'tc:push-resubscribe' });
+      }
+    })
+  );
+});
+
 self.addEventListener('fetch', (event) => {
+  if (PUSH_ONLY_MODE) return;
+
   const req = event.request;
   if (req.method !== 'GET') return;
 
@@ -86,12 +233,13 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Never cache or intercept Supabase API / Auth / Storage calls
+  // Never cache or intercept Supabase API / Auth / Storage / Functions calls
   if (
     url.hostname.includes('supabase.co') ||
     url.pathname.startsWith('/rest/') ||
     url.pathname.startsWith('/auth/') ||
-    url.pathname.startsWith('/storage/')
+    url.pathname.startsWith('/storage/') ||
+    url.pathname.startsWith('/functions/')
   ) {
     return;
   }

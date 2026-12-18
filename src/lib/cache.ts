@@ -93,6 +93,27 @@ export function updateBadgeCounts(patch: Partial<AppBadgeCounts>): void {
   }
   badgeCounts = next;
   badgeListeners.forEach((fn) => fn(next));
+
+  if (typeof navigator !== 'undefined') {
+    const total =
+      next.unreadChats +
+      next.unreadNotifications +
+      next.pendingDares +
+      next.pendingFollowRequests;
+    const nav = navigator as Navigator & {
+      setAppBadge?: (count?: number) => Promise<void>;
+      clearAppBadge?: () => Promise<void>;
+    };
+    try {
+      if (total > 0 && typeof nav.setAppBadge === 'function') {
+        void nav.setAppBadge(total).catch(() => {});
+      } else if (total === 0 && typeof nav.clearAppBadge === 'function') {
+        void nav.clearAppBadge().catch(() => {});
+      }
+    } catch {
+      // ignore unsupported badge API errors
+    }
+  }
 }
 
 export function subscribeBadgeCounts(listener: (next: AppBadgeCounts) => void): () => void {

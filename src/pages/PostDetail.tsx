@@ -1,6 +1,6 @@
 import { ArrowLeft } from 'lucide-react';
 import { AnimatePresence } from 'motion/react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { BottomNav } from '../components/BottomNav';
 import { CommentsSheet } from '../components/CommentsSheet';
@@ -8,7 +8,10 @@ import { GradientButton } from '../components/GradientButton';
 import { MobileShell } from '../components/MobileShell';
 import { PostCard } from '../components/PostCard';
 import { useAuth } from '../hooks/useAuth';
+import { usePostMusicMap } from '../hooks/useContentMusic';
 import { useToast } from '../hooks/useToast';
+import { deleteMedia } from '../lib/mediaDelete';
+import { getSeedPostById } from '../lib/seedUsers200';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { FeedPost } from '../lib/types';
 
@@ -25,9 +28,18 @@ export function PostDetail() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [commentsOpen, setCommentsOpen] = useState(Boolean(targetCommentId));
+  const detailPostIds = useMemo(() => (post ? [post.id] : []), [post]);
+  const { musicMap, refreshPostMusic, removePostMusicLocal } = usePostMusicMap(detailPostIds);
 
   const fetchPost = useCallback(async () => {
-    if (!postId || !isSupabaseConfigured) {
+    if (!postId) {
+      setLoading(false);
+      return;
+    }
+    if (!isSupabaseConfigured) {
+      const seed = getSeedPostById(postId);
+      if (seed) setPost(seed);
+      else setError('This post could not be found.');
       setLoading(false);
       return;
     }
@@ -45,13 +57,23 @@ export function PostDetail() {
 
       if (fetchErr) throw fetchErr;
       if (!data) {
-        setError('This post could not be found.');
-        setPost(null);
+        const seed = getSeedPostById(postId);
+        if (seed) {
+          setPost(seed);
+        } else {
+          setError('This post could not be found.');
+          setPost(null);
+        }
       } else {
         setPost(data as FeedPost);
       }
     } catch {
-      setError('Could not load this post right now.');
+      const seed = getSeedPostById(postId);
+      if (seed) {
+        setPost(seed);
+      } else {
+        setError('Could not load this post right now.');
+      }
     } finally {
       setLoading(false);
     }
@@ -135,6 +157,10 @@ export function PostDetail() {
         .eq('id', post.id)
         .eq('user_id', user.id);
       if (delErr) throw delErr;
+      void deleteMedia([
+        post.media_url,
+        ...(post.media?.map((m) => m.url) ?? []),
+      ]);
       showToast('Post deleted', 'info');
       navigate(-1);
     } catch {
@@ -177,6 +203,9 @@ export function PostDetail() {
           ) : (
             <PostCard
               post={post}
+              musicAttachment={musicMap[post.id] ?? null}
+              onMusicUpdated={refreshPostMusic}
+              onMusicRemoved={removePostMusicLocal}
               onToggleLike={handleToggleLike}
               onToggleSave={handleToggleSave}
               onOpenComments={() => setCommentsOpen(true)}

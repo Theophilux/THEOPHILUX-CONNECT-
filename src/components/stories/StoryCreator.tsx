@@ -4,6 +4,9 @@ import {
   Check,
   Image as ImageIcon,
   Minus,
+  Music,
+  Pause,
+  Play,
   Plus,
   Smile,
   Star,
@@ -20,11 +23,22 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { useAuth } from '../../hooks/useAuth';
+import { useIsAdmin } from '../../hooks/useIsAdmin';
+import { useMusicStatus } from '../../hooks/useMusicStatus';
 import { useToast } from '../../hooks/useToast';
-import { compressCanvasToBudget, loadImageElement } from '../../lib/imageUtils';
+import {
+  pauseCurrentMusic,
+  startAudioSegment,
+  stopAllMusic,
+  subscribeAudioPlayback,
+} from '../../lib/audioPreview';
+import { compressCanvasToBudget, isImageFile, loadImageElement } from '../../lib/imageUtils';
+import { extractUploadErrorDetails, MediaUploadError, uploadMedia } from '../../lib/mediaUpload';
+import { upsertStoryMusic, type MusicSelectionDraft } from '../../lib/music';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import type { StoryAudience } from '../../lib/types';
 import { GradientButton } from '../GradientButton';
+import { MusicPicker } from '../music/MusicPicker';
 import { CloseFriendsManager } from './CloseFriendsManager';
 
 interface StoryCreatorProps {
@@ -43,6 +57,8 @@ interface PlacedSticker {
 
 const STORY_GRADIENTS = [
   { id: 'brand', label: 'Theophilux', from: '#7C3AED', via: '#EC4899', to: '#F59E0B' },
+  { id: 'nairobi', label: 'Nairobi Neon', from: '#311042', via: '#A21CAF', to: '#22D3EE' },
+  { id: 'coastline', label: 'Coastline', from: '#0F766E', via: '#0EA5E9', to: '#38BDF8' },
   { id: 'sunset', label: 'Sunset', from: '#F97316', via: '#EF4444', to: '#DB2777' },
   { id: 'ocean', label: 'Ocean', from: '#0EA5E9', via: '#2563EB', to: '#4F46E5' },
   { id: 'emerald', label: 'Emerald', from: '#10B981', via: '#059669', to: '#0F766E' },
@@ -59,22 +75,39 @@ const STORY_FONTS = [
   { id: 'mono', label: 'Typewriter', cssClass: 'font-mono font-bold', canvasFont: '700 54px monospace' },
 ] as const;
 
-const STICKER_EMOJIS = ['🔥', '❤️', '😂', '✨', '🥳', '💯', '🇰🇪', '🙌', '😍', '🤩', '🫶', '⚡'];
+const STORY_FRAMES = [
+  { id: 'none', label: 'Clean', borderColor: null },
+  { id: 'neon-glow', label: 'Neon Frame', borderColor: '#EC4899' },
+  { id: 'gold-luxe', label: 'Gold Foil', borderColor: '#F59E0B' },
+] as const;
+
+type StoryFrameId = (typeof STORY_FRAMES)[number]['id'];
+
+const STICKER_EMOJIS = [
+  '🔥', '❤️', '😂', '✨', '🥳', '💯',
+  '🇰🇪', '🙌', '😍', '🤩', '🫶', '⚡',
+  '🏆', '💎', '🎧', '🌴', '💘', '🥂',
+];
 
 export function StoryCreator({ open, onClose, onPublished }: StoryCreatorProps) {
   const { user } = useAuth();
+  const { isAdmin } = useIsAdmin();
   const { showToast } = useToast();
+  const { enabled: musicEnabled } = useMusicStatus();
 
   const galleryInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef<{ id: string } | null>(null);
+  const cachedBlobRef = useRef<Blob | null>(null);
+  const cachedUploadUrlRef = useRef<string | null>(null);
 
   const [mode, setMode] = useState<'photo' | 'text'>('photo');
   const [photoSrc, setPhotoSrc] = useState<string | null>(null);
   const [textContent, setTextContent] = useState('');
   const [gradientIdx, setGradientIdx] = useState(0);
   const [fontIdx, setFontIdx] = useState(0);
+  const [storyFrame, setStoryFrame] = useState<StoryFrameId>('none');
 
   const [caption, setCaption] = useState('');
   const [audience, setAudience] = useState<StoryAudience>('everyone');
@@ -90,7 +123,27 @@ export function StoryCreator({ open, onClose, onPublished }: StoryCreatorProps) 
   const [pollA, setPollA] = useState('Yes 🔥');
   const [pollB, setPollB] = useState('No 👀');
 
+  const [musicSelection, setMusicSelection] = useState<MusicSelectionDraft | null>(null);
+  const [musicPickerOpen, setMusicPickerOpen] = useState(false);
+  const [musicPreviewPlaying, setMusicPreviewPlaying] = useState(false);
+
   const [publishing, setPublishing] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadErrorDetails, setUploadErrorDetails] = useState<{
+    message: string;
+    statusCode?: string | number;
+  } | null>(null);
+  const [showErrorDetails, setShowErrorDetails] = useState(false);
+
+  useEffect(() => {
+    const unsub = subscribeAudioPlayback((st) => {
+      setMusicPreviewPlaying(st.activeKey === 'story-creator-preview' && st.playing);
+    });
+    return () => {
+      unsub();
+      stopAllMusic();
+    };
+  }, []);
 
   useEffect(() => {
     if (!open || !user || !isSupabaseConfigured) return;
@@ -111,8 +164,18 @@ export function StoryCreator({ open, onClose, onPublished }: StoryCreatorProps) 
 
   if (!open) return null;
 
+  const resetDraftCache = () => {
+    cachedBlobRef.current = null;
+    cachedUploadUrlRef.current = null;
+    setUploadError(null);
+    setUploadErrorDetails(null);
+    setShowErrorDetails(false);
+  };
+
   const resetAndClose = () => {
+    stopAllMusic();
     if (photoSrc?.startsWith('blob:')) URL.revokeObjectURL(photoSrc);
+    resetDraftCache();
     setPhotoSrc(null);
     setTextContent('');
     setCaption('');
@@ -122,9 +185,12 @@ export function StoryCreator({ open, onClose, onPublished }: StoryCreatorProps) 
     setPollQuestion('');
     setPollA('Yes 🔥');
     setPollB('No 👀');
+    setMusicSelection(null);
+    setMusicPickerOpen(false);
     setStickerDrawerOpen(false);
     setAudience('everyone');
     setMode('photo');
+    setStoryFrame('none');
     onClose();
   };
 
@@ -132,11 +198,12 @@ export function StoryCreator({ open, onClose, onPublished }: StoryCreatorProps) 
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
+    if (!isImageFile(file)) {
       showToast('Pick a JPG, PNG, or WebP photo for your story.', 'error');
       return;
     }
     if (photoSrc?.startsWith('blob:')) URL.revokeObjectURL(photoSrc);
+    resetDraftCache();
     setPhotoSrc(URL.createObjectURL(file));
     setMode('photo');
   };
@@ -238,10 +305,29 @@ export function StoryCreator({ open, onClose, onPublished }: StoryCreatorProps) 
       ctx.fillText(s.emoji, x, y);
     }
 
+    // Optional studio border overlay
+    if (storyFrame !== 'none') {
+      const frameGrad = ctx.createLinearGradient(0, 0, width, height);
+      if (storyFrame === 'neon-glow') {
+        frameGrad.addColorStop(0, '#EC4899');
+        frameGrad.addColorStop(0.5, '#7C3AED');
+        frameGrad.addColorStop(1, '#22D3EE');
+      } else {
+        frameGrad.addColorStop(0, '#FDE047');
+        frameGrad.addColorStop(0.5, '#F59E0B');
+        frameGrad.addColorStop(1, '#B45309');
+      }
+      ctx.lineWidth = 28;
+      ctx.strokeStyle = frameGrad;
+      ctx.strokeRect(14, 14, width - 28, height - 28);
+    }
+
     return compressCanvasToBudget(canvas);
   };
 
-  const handlePublish = async () => {
+  const [uploadProgress, setUploadProgress] = useState(0);
+
+  const handlePublish = async (retry = false) => {
     if (!user || !isSupabaseConfigured || publishing) return;
     if (mode === 'photo' && !photoSrc) {
       showToast('Choose a photo or switch to Text mode.', 'warning');
@@ -257,41 +343,129 @@ export function StoryCreator({ open, onClose, onPublished }: StoryCreatorProps) 
     }
 
     setPublishing(true);
+    setUploadProgress(5);
+    setUploadError(null);
+    setUploadErrorDetails(null);
+    setShowErrorDetails(false);
+    if (!retry) {
+      cachedBlobRef.current = null;
+      cachedUploadUrlRef.current = null;
+    }
+
     try {
-      const storyBlob = await renderStoryToBlob();
-      const path = `${user.id}/stories/${Date.now()}.jpg`;
-      const { error: uploadErr } = await supabase.storage
-        .from('posts')
-        .upload(path, storyBlob, { upsert: false, contentType: 'image/jpeg' });
+      let {
+        data: { session },
+        error: sessionErr,
+      } = await supabase.auth.getSession();
 
-      if (uploadErr) throw uploadErr;
+      const expiresSoon =
+        typeof session?.expires_at === 'number' &&
+        session.expires_at * 1000 <= Date.now() + 90_000;
 
-      const { data: urlData } = supabase.storage.from('posts').getPublicUrl(path);
+      if (sessionErr || !session?.user || expiresSoon) {
+        const refreshed = await supabase.auth.refreshSession();
+        if (!refreshed.error && refreshed.data.session?.user) {
+          session = refreshed.data.session;
+          sessionErr = null;
+        }
+      }
+
+      if (sessionErr || !session?.user) {
+        showToast('Please log in again', 'error');
+        onClose();
+        window.location.hash = '#/login';
+        return;
+      }
+
+      const userId = session.user.id;
+      const storyBlob = cachedBlobRef.current ?? (await renderStoryToBlob());
+      cachedBlobRef.current = storyBlob;
+
+      const publicUrl =
+        cachedUploadUrlRef.current ??
+        (await uploadMedia(
+          storyBlob,
+          'story_media',
+          (pct) => setUploadProgress(Math.max(10, Math.min(90, pct))),
+          { fileName: 'story.jpg' }
+        ));
+      cachedUploadUrlRef.current = publicUrl;
+
+      setUploadProgress(94);
       const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
 
-      const { error: insertErr } = await supabase.from('stories').insert({
-        user_id: user.id,
-        media_url: urlData.publicUrl,
-        caption: caption.trim() || null,
-        expires_at: expiresAt,
-        audience,
-        poll_question: pollOpen ? pollQuestion.trim() : null,
-        poll_a: pollOpen ? pollA.trim() : null,
-        poll_b: pollOpen ? pollB.trim() : null,
-      });
+      const { data: insertedStory, error: insertErr } = await supabase
+        .from('stories')
+        .insert({
+          user_id: userId,
+          media_url: publicUrl,
+          caption: caption.trim() || null,
+          expires_at: expiresAt,
+          audience,
+          poll_question: pollOpen ? pollQuestion.trim() : null,
+          poll_a: pollOpen ? pollA.trim() : null,
+          poll_b: pollOpen ? pollB.trim() : null,
+        })
+        .select('id')
+        .single();
 
       if (insertErr) throw insertErr;
 
-      showToast(
-        audience === 'close_friends' ? 'Shared with Close Friends 💚' : 'Story posted! 🔥',
-        'success'
-      );
+      let musicAttachFailed = false;
+      const draftMusic = musicSelection;
+      if (musicEnabled && draftMusic && insertedStory?.id) {
+        try {
+          await upsertStoryMusic(insertedStory.id, draftMusic);
+        } catch {
+          musicAttachFailed = true;
+          showToast('Posted without music', 'warning', {
+            actionLabel: 'Retry',
+            durationMs: 8000,
+            onAction: () => {
+              upsertStoryMusic(insertedStory.id, draftMusic)
+                .then(() => {
+                  showToast('Music added to your story! 🎵', 'success');
+                  window.dispatchEvent(new Event('tc:stories-refresh'));
+                })
+                .catch(() => showToast('Could not attach music right now.', 'error'));
+            },
+          });
+        }
+      }
+
+      setUploadProgress(100);
+      if (!musicAttachFailed) {
+        showToast(
+          audience === 'close_friends' ? 'Shared with Close Friends 💚' : 'Story posted! 🔥',
+          'success'
+        );
+      }
       onPublished?.();
       resetAndClose();
-    } catch {
-      showToast('Could not post your story right now. Try again!', 'error');
+    } catch (err) {
+      const details = extractUploadErrorDetails(err);
+      const isRlsErr =
+        String(details.statusCode ?? '') === '42501' ||
+        details.message.toLowerCase().includes('row-level security');
+      if (isRlsErr) {
+        console.error('STORY_PUBLISH_ERROR', err);
+      } else {
+        console.error('UPLOAD_ERROR', err);
+      }
+      const friendly =
+        err instanceof MediaUploadError
+          ? err.message
+          : isRlsErr
+          ? isAdmin
+            ? 'Media uploaded, but a database permission rule (42501) blocked saving the story.'
+            : 'Could not save your story right now. Try again shortly!'
+          : 'Could not post your story right now. Try again!';
+      setUploadError(friendly);
+      setUploadErrorDetails(details);
+      showToast(friendly, 'error');
     } finally {
       setPublishing(false);
+      setUploadProgress(0);
     }
   };
 
@@ -350,6 +524,21 @@ export function StoryCreator({ open, onClose, onPublished }: StoryCreatorProps) 
             </div>
 
             <div className="flex items-center gap-1">
+              {musicEnabled && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopAllMusic();
+                    setMusicPickerOpen(true);
+                  }}
+                  aria-label="Add music to story"
+                  className={`flex h-10 w-10 items-center justify-center rounded-full cursor-pointer ${
+                    musicSelection ? 'bg-[#EC4899] text-white' : 'bg-white/10 text-white hover:bg-white/20'
+                  }`}
+                >
+                  <Music size={18} />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setStickerDrawerOpen((p) => !p)}
@@ -450,6 +639,18 @@ export function StoryCreator({ open, onClose, onPublished }: StoryCreatorProps) 
                 </div>
               )}
 
+              {/* Studio Frame Preview Overlay */}
+              {storyFrame !== 'none' && (
+                <div
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute inset-0 z-10 border-[6px] ${
+                    storyFrame === 'neon-glow'
+                      ? 'border-[#EC4899] shadow-[inset_0_0_24px_rgba(236,72,153,0.45)]'
+                      : 'border-[#F59E0B] shadow-[inset_0_0_24px_rgba(245,158,11,0.45)]'
+                  }`}
+                />
+              )}
+
               {/* Placed Emoji Stickers */}
               {stickers.map((stk) => {
                 const isSelected = stk.id === selectedStickerId;
@@ -478,6 +679,62 @@ export function StoryCreator({ open, onClose, onPublished }: StoryCreatorProps) 
                   </div>
                 );
               })}
+
+              {/* Attached Music Chip Overlay on Story Stage */}
+              {musicEnabled && musicSelection && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute top-3 left-3 right-3 z-20 flex justify-center"
+                >
+                  <div className="inline-flex max-w-full items-center gap-2 rounded-full border border-white/20 bg-black/65 px-2.5 py-1 text-white backdrop-blur-md shadow-lg">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (musicPreviewPlaying) {
+                          pauseCurrentMusic();
+                        } else {
+                          void startAudioSegment({
+                            key: 'story-creator-preview',
+                            previewUrl: musicSelection.track.previewUrl,
+                            songId: musicSelection.track.id,
+                            startSec: musicSelection.start_sec,
+                            clipSec: musicSelection.clip_sec,
+                            volume: musicSelection.music_volume,
+                            muted: false,
+                            loop: true,
+                            maxPreviewSec: 15,
+                          });
+                        }
+                      }}
+                      aria-label={musicPreviewPlaying ? 'Pause music' : 'Play music'}
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#EC4899] text-white cursor-pointer"
+                    >
+                      {musicPreviewPlaying ? <Pause size={11} /> : <Play size={11} className="ml-0.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        stopAllMusic();
+                        setMusicPickerOpen(true);
+                      }}
+                      className="min-w-0 truncate text-xs font-semibold cursor-pointer"
+                    >
+                      ♪ {musicSelection.track.title} · {musicSelection.track.artist}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        stopAllMusic();
+                        setMusicSelection(null);
+                      }}
+                      aria-label="Remove story music"
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-white/70 hover:text-white cursor-pointer"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Live Poll Sticker Preview */}
               {pollOpen && (
@@ -614,6 +871,30 @@ export function StoryCreator({ open, onClose, onPublished }: StoryCreatorProps) 
               </div>
             )}
 
+            {/* Studio Border Frame Selector */}
+            <div className="flex items-center justify-between gap-2 border-t border-white/10 px-4 py-2">
+              <span className="text-[11px] font-bold text-white/65">Studio Frame</span>
+              <div className="flex items-center gap-1.5">
+                {STORY_FRAMES.map((fr) => (
+                  <button
+                    key={fr.id}
+                    type="button"
+                    onClick={() => {
+                      resetDraftCache();
+                      setStoryFrame(fr.id);
+                    }}
+                    className={`min-h-[30px] rounded-xl px-2.5 text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                      storyFrame === fr.id
+                        ? 'bg-white text-[#111118]'
+                        : 'bg-white/10 text-white/75 hover:bg-white/15'
+                    }`}
+                  >
+                    {fr.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {/* Photo replace quick button */}
             {mode === 'photo' && photoSrc && (
               <div className="flex items-center justify-center gap-2 border-t border-white/10 px-4 py-2">
@@ -725,8 +1006,61 @@ export function StoryCreator({ open, onClose, onPublished }: StoryCreatorProps) 
                 </button>
               </div>
 
+              {publishing && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-white/75">
+                    <span>Uploading story...</span>
+                    <span className="tabular-nums">{uploadProgress}%</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className="h-full rounded-full bg-brand-gradient transition-all duration-200"
+                      style={{ width: `${uploadProgress}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {uploadError && (
+                <div
+                  role="alert"
+                  className="rounded-2xl border border-rose-500/40 bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-200 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span>{uploadError}</span>
+                    <button
+                      type="button"
+                      disabled={publishing}
+                      onClick={() => void handlePublish(true)}
+                      className="min-h-[32px] shrink-0 rounded-full bg-rose-600 hover:bg-rose-500 px-3 text-[11px] font-bold text-white cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                  {isAdmin && uploadErrorDetails && (
+                    <div className="pt-1 border-t border-rose-500/20">
+                      <button
+                        type="button"
+                        onClick={() => setShowErrorDetails((p) => !p)}
+                        className="text-[11px] font-semibold underline hover:opacity-80 cursor-pointer"
+                      >
+                        {showErrorDetails ? 'Hide details' : 'Show details'}
+                      </button>
+                      {showErrorDetails && (
+                        <div className="mt-1 rounded-xl bg-black/35 p-2 text-[10.5px] font-mono break-all text-rose-200 space-y-0.5">
+                          {uploadErrorDetails.statusCode !== undefined && (
+                            <p>Status: {String(uploadErrorDetails.statusCode)}</p>
+                          )}
+                          <p>Message: {uploadErrorDetails.message}</p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <GradientButton
-                onClick={handlePublish}
+                onClick={() => void handlePublish(false)}
                 loading={publishing}
                 disabled={mode === 'photo' ? !photoSrc : !textContent.trim()}
               >
@@ -742,6 +1076,28 @@ export function StoryCreator({ open, onClose, onPublished }: StoryCreatorProps) 
         onClose={() => setCfManagerOpen(false)}
         onCountChange={setCloseFriendsCount}
       />
+
+      {musicPickerOpen && musicEnabled && (
+        <MusicPicker
+          maxClipSec={15}
+          hasOriginalAudio={false}
+          initialSelection={musicSelection}
+          onConfirm={(sel) => {
+            setMusicSelection(sel);
+            setMusicPickerOpen(false);
+            showToast(`Added "${sel.track.title}" 🎵`, 'success');
+          }}
+          onRemove={
+            musicSelection
+              ? () => {
+                  setMusicSelection(null);
+                  setMusicPickerOpen(false);
+                }
+              : undefined
+          }
+          onClose={() => setMusicPickerOpen(false)}
+        />
+      )}
     </>
   );
 }

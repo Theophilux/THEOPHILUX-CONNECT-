@@ -19,11 +19,29 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
+import { useIsAdmin } from '../hooks/useIsAdmin';
+import { useMediaStatus } from '../hooks/useMediaStatus';
+import { useMusicStatus } from '../hooks/useMusicStatus';
 import { useToast } from '../hooks/useToast';
-import { captureVideoThumbnail, cropAndCompressPostImage } from '../lib/imageUtils';
+import { pauseCurrentMusic, startAudioSegment, stopAllMusic, subscribeAudioPlayback } from '../lib/audioPreview';
+import {
+  captureVideoThumbnail,
+  createFallbackVideoPoster,
+  cropAndCompressPostImage,
+  isImageFile,
+  isVideoFile,
+  readFileAsObjectOrDataUrl,
+} from '../lib/imageUtils';
+import {
+  extractUploadErrorDetails,
+  MediaUploadError,
+  uploadMedia,
+  validateVideoBeforeUpload,
+} from '../lib/mediaUpload';
+import { resolveSongs, upsertPostMusic, type MusicSelectionDraft } from '../lib/music';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { PersonSummary } from '../lib/types';
 import { Avatar } from './Avatar';
@@ -31,13 +49,11 @@ import { BottomNav } from './BottomNav';
 import { GradientButton } from './GradientButton';
 import { MentionInput } from './MentionInput';
 import { MobileShell } from './MobileShell';
-import { SongPickerModal } from './SongPickerModal';
+import { MusicPicker } from './music/MusicPicker';
 import { VerifiedBadge } from './VerifiedBadge';
 
 const MAX_CAPTION = 300;
 const MAX_CAROUSEL_ITEMS = 10;
-const MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB
-const MAX_VIDEO_SECONDS = 60;
 
 interface DraftMediaItem {
   id: string;
@@ -47,14 +63,22 @@ interface DraftMediaItem {
   previewUrl: string;
   thumbnailBlob?: Blob;
   thumbnailPreviewUrl?: string;
+  durationSec?: number;
   sizeLabel: string;
+  uploadStatus?: 'idle' | 'uploading' | 'done' | 'error';
+  uploadProgress?: number;
+  uploadedUrl?: string;
+  uploadedThumbUrl?: string;
 }
 
 export function CreatePost() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { user, profile } = useAuth();
+  const { isAdmin } = useIsAdmin();
   const { showToast } = useToast();
+  const { enabled: musicEnabled } = useMusicStatus();
+  const { limits: mediaLimits } = useMediaStatus();
 
   const initialMode = searchParams.get('type') === 'reel' ? 'reel' : 'post';
   const [postMode, setPostMode] = useState<'post' | 'reel'>(initialMode);
@@ -74,15 +98,9 @@ export function CreatePost() {
   const [reelItem, setReelItem] = useState<DraftMediaItem | null>(null);
   const [audioTitle, setAudioTitle] = useState('Original Audio · Kenya Vibes');
 
-  // Attached Song for Photo/Carousel Posts
-  const [attachedSong, setAttachedSong] = useState<{
-    title: string;
-    artist: string;
-    audioUrl: string;
-    coverUrl?: string;
-  } | null>(null);
-  const [showSongPicker, setShowSongPicker] = useState(false);
-  const songAudioRef = useRef<HTMLAudioElement | null>(null);
+  // Soundstripe attached music
+  const [musicSelection, setMusicSelection] = useState<MusicSelectionDraft | null>(null);
+  const [showMusicPicker, setShowMusicPicker] = useState(false);
   const [songAudioPlaying, setSongAudioPlaying] = useState(false);
 
   // Extra IG fields
@@ -107,6 +125,48 @@ export function CreatePost() {
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [errorDetails, setErrorDetails] = useState<{
+    message: string;
+    statusCode?: string | number;
+  } | null>(null);
+  const [showErrorDetails, setShowErrorDetails] = useState(false);
+  const [failedIndices, setFailedIndices] = useState<number[]>([]);
+  const draftPostIdRef = useRef<string | null>(null);
+
+  const preselectSongId = searchParams.get('songId');
+
+  useEffect(() => {
+    const unsub = subscribeAudioPlayback((st) => {
+      setSongAudioPlaying(st.activeKey === 'create-post-preview' && st.playing);
+    });
+    return () => {
+      unsub();
+      stopAllMusic();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!musicEnabled || !preselectSongId) return;
+    let cancelled = false;
+    resolveSongs([preselectSongId], false)
+      .then(({ tracksById }) => {
+        if (cancelled) return;
+        const track = tracksById[preselectSongId];
+        if (!track) return;
+        const cap = Math.min(30, Math.max(1, Math.floor(track.durationSec || 30)));
+        setMusicSelection({
+          track,
+          start_sec: 0,
+          clip_sec: cap,
+          music_volume: 1,
+          original_volume: 0.5,
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [musicEnabled, preselectSongId]);
 
   useEffect(() => {
     if (!user || !isSupabaseConfigured) return;
@@ -175,42 +235,54 @@ export function CreatePost() {
     };
   }, [tagModalOpen, tagQuery, user?.id]);
 
-  const readFileAsDataUrl = (file: File): Promise<string> =>
-    new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(new Error('Could not read file'));
-      reader.readAsDataURL(file);
-    });
-
   const processSingleImageFile = async (file: File): Promise<DraftMediaItem> => {
-    const dataUrl = await readFileAsDataUrl(file);
-    const { blob, previewUrl } = await cropAndCompressPostImage(dataUrl);
-    return {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      kind: 'image',
-      file,
-      uploadBlob: blob,
-      previewUrl,
-      sizeLabel: `${Math.max(1, Math.round(blob.size / 1024))} KB`,
-    };
+    const { src, revoke } = await readFileAsObjectOrDataUrl(file);
+    try {
+      const { blob, previewUrl } = await cropAndCompressPostImage(src);
+      return {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        kind: 'image',
+        file,
+        uploadBlob: blob,
+        previewUrl,
+        sizeLabel: `${Math.max(1, Math.round(blob.size / 1024))} KB`,
+        uploadStatus: 'idle',
+        uploadProgress: 0,
+      };
+    } finally {
+      revoke();
+    }
   };
 
   const processSingleVideoFile = async (file: File): Promise<DraftMediaItem> => {
-    if (file.size > MAX_VIDEO_BYTES) {
-      throw new Error(
-        `"${file.name}" is larger than 50 MB. Please trim or pick a smaller video.`
-      );
+    await validateVideoBeforeUpload(file);
+
+    let thumbBlob: Blob | undefined;
+    let thumbPreview: string | undefined;
+    let duration = 0;
+
+    try {
+      const thumb = await captureVideoThumbnail(file);
+      thumbBlob = thumb.blob;
+      thumbPreview = thumb.previewUrl;
+      duration = thumb.duration;
+    } catch {
+      try {
+        const fallback = await createFallbackVideoPoster();
+        thumbBlob = fallback.blob;
+        thumbPreview = fallback.previewUrl;
+      } catch {
+        // Proceed without poster if canvas failed
+      }
     }
 
-    const { blob: thumbBlob, previewUrl: thumbPreview, duration } =
-      await captureVideoThumbnail(file);
-
-    if (duration > MAX_VIDEO_SECONDS + 0.5) {
-      URL.revokeObjectURL(thumbPreview);
-      throw new Error(
-        `"${file.name}" is ${Math.round(duration)}s long. Videos can be up to 60 seconds.`
-      );
+    if (duration > 0) {
+      try {
+        await validateVideoBeforeUpload(file, { durationSec: duration });
+      } catch (err) {
+        if (thumbPreview) URL.revokeObjectURL(thumbPreview);
+        throw err;
+      }
     }
 
     const videoUrl = URL.createObjectURL(file);
@@ -222,7 +294,10 @@ export function CreatePost() {
       previewUrl: videoUrl,
       thumbnailBlob: thumbBlob,
       thumbnailPreviewUrl: thumbPreview,
+      durationSec: duration > 0 ? Math.round(duration) : 30,
       sizeLabel: `${(file.size / (1024 * 1024)).toFixed(1)} MB`,
+      uploadStatus: 'idle',
+      uploadProgress: 0,
     };
   };
 
@@ -244,12 +319,14 @@ export function CreatePost() {
 
     setProcessing(true);
     setError(null);
+    setErrorDetails(null);
+    setShowErrorDetails(false);
     try {
       const processed: DraftMediaItem[] = [];
       for (const file of toProcess) {
-        if (file.type.startsWith('image/')) {
+        if (isImageFile(file)) {
           processed.push(await processSingleImageFile(file));
-        } else if (file.type.startsWith('video/')) {
+        } else if (isVideoFile(file)) {
           processed.push(await processSingleVideoFile(file));
         } else {
           showToast(`Skipped unsupported file "${file.name}".`, 'warning');
@@ -261,7 +338,9 @@ export function CreatePost() {
         setStep('details');
       }
     } catch (err) {
+      console.error('UPLOAD_ERROR', err);
       setError(err instanceof Error ? err.message : 'Could not prepare one of your files.');
+      setErrorDetails(extractUploadErrorDetails(err));
     } finally {
       setProcessing(false);
     }
@@ -272,13 +351,15 @@ export function CreatePost() {
     e.target.value = '';
     if (!file) return;
 
-    if (!file.type.startsWith('video/')) {
+    if (!isVideoFile(file)) {
       setError('Please pick a valid MP4, WebM, or MOV video for your Reel.');
       return;
     }
 
     setProcessing(true);
     setError(null);
+    setErrorDetails(null);
+    setShowErrorDetails(false);
     try {
       const item = await processSingleVideoFile(file);
       if (reelItem) {
@@ -286,15 +367,19 @@ export function CreatePost() {
         if (reelItem.thumbnailPreviewUrl) URL.revokeObjectURL(reelItem.thumbnailPreviewUrl);
       }
       setReelItem(item);
+      draftPostIdRef.current = null;
       setStep('details');
     } catch (err) {
+      console.error('UPLOAD_ERROR', err);
       setError(err instanceof Error ? err.message : 'Could not load that video.');
+      setErrorDetails(extractUploadErrorDetails(err));
     } finally {
       setProcessing(false);
     }
   };
 
   const removeMediaAt = (idx: number) => {
+    draftPostIdRef.current = null;
     setMediaItems((prev) => {
       const target = prev[idx];
       if (target) {
@@ -331,7 +416,7 @@ export function CreatePost() {
     });
   };
 
-  const handlePublish = async () => {
+  const executePublish = async (retryFailedOnly = false) => {
     if (!user || uploading) return;
 
     if (postMode === 'reel' && !reelItem) {
@@ -343,69 +428,138 @@ export function CreatePost() {
       return;
     }
 
+    let activeUserId = user.id;
+
+    if (isSupabaseConfigured) {
+      let {
+        data: { session },
+        error: sessionErr,
+      } = await supabase.auth.getSession();
+
+      const expiresSoon =
+        typeof session?.expires_at === 'number' &&
+        session.expires_at * 1000 <= Date.now() + 90_000;
+
+      if (sessionErr || !session?.user || expiresSoon) {
+        const refreshed = await supabase.auth.refreshSession();
+        if (!refreshed.error && refreshed.data.session?.user) {
+          session = refreshed.data.session;
+          sessionErr = null;
+        }
+      }
+
+      if (sessionErr || !session?.user) {
+        setError('Please log in again');
+        showToast('Please log in again', 'error');
+        navigate('/login', { replace: true });
+        return;
+      }
+      activeUserId = session.user.id;
+    }
+
     setUploading(true);
-    setUploadProgress(10);
+    setUploadProgress(5);
     setError(null);
+    setErrorDetails(null);
+    setShowErrorDetails(false);
+    if (!retryFailedOnly) {
+      setFailedIndices([]);
+    }
 
     try {
       const stamp = Date.now();
 
       if (postMode === 'reel' && reelItem) {
-        const ext = reelItem.file?.name.split('.').pop()?.toLowerCase() || 'mp4';
-        const videoPath = `${user.id}/${stamp}-0.${ext}`;
-        const thumbPath = `${user.id}/${stamp}-thumb.jpg`;
-
-        let finalVideoUrl = reelItem.previewUrl;
-        let finalThumbUrl = reelItem.thumbnailPreviewUrl || reelItem.previewUrl;
+        let finalVideoUrl = reelItem.uploadedUrl || reelItem.previewUrl;
+        let finalThumbUrl =
+          reelItem.uploadedThumbUrl || reelItem.thumbnailPreviewUrl || reelItem.previewUrl;
 
         if (isSupabaseConfigured) {
-          setUploadProgress(30);
-          const { error: vidErr } = await supabase.storage
-            .from('posts')
-            .upload(videoPath, reelItem.uploadBlob, {
-              upsert: false,
-              contentType: reelItem.file?.type || 'video/mp4',
-            });
-          if (vidErr) throw vidErr;
-          finalVideoUrl = supabase.storage.from('posts').getPublicUrl(videoPath).data.publicUrl;
-
-          setUploadProgress(55);
-          if (reelItem.thumbnailBlob) {
-            const { error: thumbErr } = await supabase.storage
-              .from('posts')
-              .upload(thumbPath, reelItem.thumbnailBlob, {
-                upsert: false,
-                contentType: 'image/jpeg',
-              });
-            if (!thumbErr) {
-              finalThumbUrl = supabase.storage.from('posts').getPublicUrl(thumbPath).data.publicUrl;
+          if (!reelItem.uploadedUrl) {
+            setReelItem((prev) =>
+              prev ? { ...prev, uploadStatus: 'uploading', uploadProgress: 5 } : prev
+            );
+            try {
+              finalVideoUrl = await uploadMedia(
+                reelItem.uploadBlob,
+                'post_media',
+                (pct) => {
+                  setUploadProgress(Math.round(5 + pct * 0.7));
+                  setReelItem((prev) =>
+                    prev ? { ...prev, uploadStatus: 'uploading', uploadProgress: pct } : prev
+                  );
+                },
+                { fileName: reelItem.file?.name || 'reel.mp4' }
+              );
+              setReelItem((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      uploadStatus: 'done',
+                      uploadProgress: 100,
+                      uploadedUrl: finalVideoUrl,
+                    }
+                  : prev
+              );
+            } catch (vidErr) {
+              setReelItem((prev) =>
+                prev ? { ...prev, uploadStatus: 'error', uploadProgress: 0 } : prev
+              );
+              setFailedIndices([0]);
+              throw vidErr;
             }
           }
 
-          setUploadProgress(80);
-          const { data: insertedPost, error: postErr } = await supabase
-            .from('posts')
-            .insert({
-              user_id: user.id,
-              media_url: finalThumbUrl,
-              caption: caption.trim() || null,
-              location: location.trim().slice(0, 60) || null,
-              is_reel: true,
-              comments_off: commentsOff,
-              hide_likes: hideLikes,
-              class_id: selectedClassId || null,
-            })
-            .select('id')
-            .single();
+          setUploadProgress(78);
+          if (reelItem.thumbnailBlob && !reelItem.uploadedThumbUrl) {
+            try {
+              finalThumbUrl = await uploadMedia(
+                reelItem.thumbnailBlob,
+                'post_media',
+                undefined,
+                { fileName: 'reel-thumb.jpg' }
+              );
+              setReelItem((prev) =>
+                prev ? { ...prev, uploadedThumbUrl: finalThumbUrl } : prev
+              );
+            } catch {
+              finalThumbUrl = finalVideoUrl;
+            }
+          }
 
-          if (postErr) throw postErr;
+          setUploadProgress(86);
+          let postId = draftPostIdRef.current;
+          if (!postId) {
+            const { data: createdPost, error: postErr } = await supabase
+              .from('posts')
+              .insert({
+                user_id: activeUserId,
+                media_url: finalThumbUrl,
+                caption: caption.trim() || null,
+                location: location.trim().slice(0, 60) || null,
+                is_reel: true,
+                comments_off: commentsOff,
+                hide_likes: hideLikes,
+                class_id: selectedClassId || null,
+              })
+              .select('id')
+              .single();
 
-          await supabase.from('post_media').insert({
-            post_id: insertedPost.id,
+            if (postErr) throw postErr;
+            postId = String(createdPost.id);
+            draftPostIdRef.current = postId;
+          }
+
+          const resolvedPostId = postId;
+          const { error: reelMediaErr } = await supabase.from('post_media').insert({
+            post_id: resolvedPostId,
             url: finalVideoUrl,
             kind: 'video',
             position: 0,
           });
+          if (reelMediaErr) throw reelMediaErr;
+
+          const insertedPost = { id: resolvedPostId };
 
           if (taggedPeople.length > 0) {
             await supabase.from('post_tags').insert(
@@ -415,9 +569,26 @@ export function CreatePost() {
               }))
             );
           }
+
+          // Music attached LAST — never blocks post publishing
+          if (musicEnabled && musicSelection) {
+            const draftMusic = musicSelection;
+            try {
+              await upsertPostMusic(insertedPost.id, draftMusic);
+            } catch {
+              showToast('Posted without music', 'warning', {
+                actionLabel: 'Retry',
+                durationMs: 8000,
+                onAction: () => {
+                  upsertPostMusic(insertedPost.id, draftMusic)
+                    .then(() => showToast('Music attached! 🎵', 'success'))
+                    .catch(() => showToast('Could not attach music right now.', 'error'));
+                },
+              });
+            }
+          }
         }
 
-        // Local cache for immediate Reels playback when demoing offline
         try {
           const localReel = {
             id: `user-reel-${stamp}`,
@@ -427,9 +598,11 @@ export function CreatePost() {
             avatarUrl: profile?.avatar_url || null,
             videoUrl: finalVideoUrl,
             caption: caption.trim() || 'My new reel on Theophilux Connect 🔥',
-            audioTitle: audioTitle.trim() || 'Original Audio',
-            audioArtist: profile?.display_name || 'You',
-            audioCoverUrl: profile?.avatar_url || undefined,
+            audioTitle:
+              musicSelection?.track.title || audioTitle.trim() || 'Original Audio',
+            audioArtist: musicSelection?.track.artist || profile?.display_name || 'You',
+            audioCoverUrl:
+              musicSelection?.track.artwork || profile?.avatar_url || undefined,
             likesCount: 0,
             commentsCount: 0,
             sharesCount: 0,
@@ -443,82 +616,173 @@ export function CreatePost() {
           localStorage.setItem('theophilux_user_reels', JSON.stringify([localReel, ...existing]));
         } catch {}
 
+        setFailedIndices([]);
         setUploadProgress(100);
         showToast('Reel published! 🎬🔥', 'success');
         navigate('/reels', { replace: true });
         return;
       }
 
-      // Carousel Post upload
-      const uploadedMedia: Array<{ url: string; kind: 'image' | 'video'; position: number }> = [];
-      let coverMediaUrl = '';
+      // Carousel / Single Post upload
+      const uploadedUrls: Array<string | undefined> = mediaItems.map((m) => m.uploadedUrl);
+      let firstThumbUrl: string | undefined = mediaItems[0]?.uploadedThumbUrl;
 
       if (isSupabaseConfigured) {
         const total = mediaItems.length;
+        const nextFailed: number[] = [];
+        let firstFriendlyError: string | null = null;
+
         for (let i = 0; i < total; i++) {
           const item = mediaItems[i];
-          const ext =
-            item.kind === 'video'
-              ? item.file?.name.split('.').pop()?.toLowerCase() || 'mp4'
-              : 'jpg';
-          const path = `${user.id}/${stamp}-${i}.${ext}`;
-
-          const { error: upErr } = await supabase.storage.from('posts').upload(path, item.uploadBlob, {
-            upsert: false,
-            contentType:
-              item.kind === 'video' ? item.file?.type || 'video/mp4' : 'image/jpeg',
-          });
-          if (upErr) throw upErr;
-
-          const publicUrl = supabase.storage.from('posts').getPublicUrl(path).data.publicUrl;
-          uploadedMedia.push({ url: publicUrl, kind: item.kind, position: i });
-
-          // First item sets post.media_url (capture thumbnail if video)
-          if (i === 0) {
-            if (item.kind === 'image') {
-              coverMediaUrl = publicUrl;
-            } else if (item.thumbnailBlob) {
-              const thumbPath = `${user.id}/${stamp}-thumb.jpg`;
-              const { error: thumbErr } = await supabase.storage
-                .from('posts')
-                .upload(thumbPath, item.thumbnailBlob, {
-                  upsert: false,
-                  contentType: 'image/jpeg',
+          if (item.uploadedUrl && (!retryFailedOnly || item.uploadStatus === 'done')) {
+            uploadedUrls[i] = item.uploadedUrl;
+            if (i === 0 && item.kind === 'video' && item.thumbnailBlob && !firstThumbUrl) {
+              try {
+                firstThumbUrl = await uploadMedia(item.thumbnailBlob, 'post_media', undefined, {
+                  fileName: 'thumb.jpg',
                 });
-              coverMediaUrl = thumbErr
-                ? publicUrl
-                : supabase.storage.from('posts').getPublicUrl(thumbPath).data.publicUrl;
-            } else {
-              coverMediaUrl = publicUrl;
+                setMediaItems((prev) =>
+                  prev.map((m, idx) =>
+                    idx === i ? { ...m, uploadedThumbUrl: firstThumbUrl } : m
+                  )
+                );
+              } catch {
+                firstThumbUrl = item.uploadedUrl;
+              }
             }
+            continue;
           }
 
-          setUploadProgress(Math.round(15 + ((i + 1) / total) * 60));
+          setMediaItems((prev) =>
+            prev.map((m, idx) =>
+              idx === i ? { ...m, uploadStatus: 'uploading', uploadProgress: 5 } : m
+            )
+          );
+
+          try {
+            const fileName =
+              item.kind === 'video'
+                ? item.file?.name || `video-${i}.mp4`
+                : `photo-${i}.jpg`;
+
+            const publicUrl = await uploadMedia(
+              item.uploadBlob,
+              'post_media',
+              (pct) => {
+                setMediaItems((prev) =>
+                  prev.map((m, idx) =>
+                    idx === i ? { ...m, uploadStatus: 'uploading', uploadProgress: pct } : m
+                  )
+                );
+                const overall = Math.round(10 + ((i + pct / 100) / total) * 65);
+                setUploadProgress(Math.min(78, overall));
+              },
+              { fileName }
+            );
+
+            uploadedUrls[i] = publicUrl;
+
+            let thumbPublicUrl = item.uploadedThumbUrl;
+            if (i === 0 && item.kind === 'video' && item.thumbnailBlob && !thumbPublicUrl) {
+              try {
+                thumbPublicUrl = await uploadMedia(item.thumbnailBlob, 'post_media', undefined, {
+                  fileName: 'thumb.jpg',
+                });
+              } catch {
+                thumbPublicUrl = publicUrl;
+              }
+              firstThumbUrl = thumbPublicUrl;
+            }
+
+            setMediaItems((prev) =>
+              prev.map((m, idx) =>
+                idx === i
+                  ? {
+                      ...m,
+                      uploadStatus: 'done',
+                      uploadProgress: 100,
+                      uploadedUrl: publicUrl,
+                      uploadedThumbUrl: thumbPublicUrl,
+                    }
+                  : m
+              )
+            );
+          } catch (fileErr) {
+            console.error('UPLOAD_ERROR', fileErr);
+            nextFailed.push(i);
+            if (!firstFriendlyError) {
+              firstFriendlyError =
+                fileErr instanceof MediaUploadError
+                  ? fileErr.message
+                  : 'Some files could not upload. Check your connection and retry.';
+              setErrorDetails(extractUploadErrorDetails(fileErr));
+            }
+            setMediaItems((prev) =>
+              prev.map((m, idx) =>
+                idx === i ? { ...m, uploadStatus: 'error', uploadProgress: 0 } : m
+              )
+            );
+          }
         }
 
-        let finalCaption = caption.trim();
-        if (attachedSong) {
-          finalCaption = `${finalCaption} [audio:${attachedSong.title}|${attachedSong.artist}|${attachedSong.audioUrl}]`.trim();
+        if (nextFailed.length > 0) {
+          setFailedIndices(nextFailed);
+          setError(firstFriendlyError || 'Some files failed to upload.');
+          setUploadProgress(0);
+          return;
         }
 
-        const { data: insertedPost, error: postErr } = await supabase
-          .from('posts')
-          .insert({
-            user_id: user.id,
-            media_url: coverMediaUrl,
-            caption: finalCaption || null,
-            location: location.trim().slice(0, 60) || null,
-            is_reel: false,
-            comments_off: commentsOff,
-            hide_likes: hideLikes,
-            class_id: selectedClassId || null,
-          })
-          .select('id')
-          .single();
+        setFailedIndices([]);
+        const uploadedMedia: Array<{ url: string; kind: 'image' | 'video'; position: number }> =
+          mediaItems.map((item, idx) => {
+            const url = uploadedUrls[idx];
+            if (!url || url.startsWith('blob:')) {
+              throw new MediaUploadError(
+                'upload_failed',
+                'One or more media items did not finish uploading. Please retry.'
+              );
+            }
+            return {
+              url,
+              kind: item.kind,
+              position: idx,
+            };
+          });
 
-        if (postErr) throw postErr;
+        const coverMediaUrl =
+          mediaItems[0].kind === 'video'
+            ? firstThumbUrl && !firstThumbUrl.startsWith('blob:')
+              ? firstThumbUrl
+              : uploadedMedia[0].url
+            : uploadedMedia[0].url;
 
-        setUploadProgress(88);
+        setUploadProgress(82);
+        const finalCaption = caption.trim();
+
+        let postId = draftPostIdRef.current;
+        if (!postId) {
+          const { data: createdPost, error: postErr } = await supabase
+            .from('posts')
+            .insert({
+              user_id: activeUserId,
+              media_url: coverMediaUrl,
+              caption: finalCaption || null,
+              location: location.trim().slice(0, 60) || null,
+              is_reel: false,
+              comments_off: commentsOff,
+              hide_likes: hideLikes,
+              class_id: selectedClassId || null,
+            })
+            .select('id')
+            .single();
+
+          if (postErr) throw postErr;
+          postId = String(createdPost.id);
+          draftPostIdRef.current = postId;
+        }
+        const insertedPost = { id: postId };
+
+        setUploadProgress(90);
         if (uploadedMedia.length > 0) {
           const { error: mediaErr } = await supabase.from('post_media').insert(
             uploadedMedia.map((m) => ({
@@ -539,12 +803,26 @@ export function CreatePost() {
             }))
           );
         }
-      } else {
-        // Offline / preview local save
-        let finalCaption = caption.trim();
-        if (attachedSong) {
-          finalCaption = `${finalCaption} [audio:${attachedSong.title}|${attachedSong.artist}|${attachedSong.audioUrl}]`.trim();
+
+        // Music attached LAST — never blocks post publishing
+        if (musicEnabled && musicSelection) {
+          const draftMusic = musicSelection;
+          try {
+            await upsertPostMusic(insertedPost.id, draftMusic);
+          } catch {
+            showToast('Posted without music', 'warning', {
+              actionLabel: 'Retry',
+              durationMs: 8000,
+              onAction: () => {
+                upsertPostMusic(insertedPost.id, draftMusic)
+                  .then(() => showToast('Music attached! 🎵', 'success'))
+                  .catch(() => showToast('Could not attach music right now.', 'error'));
+              },
+            });
+          }
         }
+      } else {
+        const finalCaption = caption.trim();
         const localPost = {
           id: `local-post-${stamp}`,
           user_id: user.id,
@@ -573,6 +851,7 @@ export function CreatePost() {
         localStorage.setItem('theophilux_user_posts', JSON.stringify([localPost, ...existing]));
       }
 
+      draftPostIdRef.current = null;
       setUploadProgress(100);
       showToast(
         mediaItems.length > 1
@@ -582,20 +861,58 @@ export function CreatePost() {
       );
       navigate(selectedClassId ? `/classes/${selectedClassId}` : '/home', { replace: true });
     } catch (err) {
-      setError(
-        err instanceof Error
+      const details = extractUploadErrorDetails(err);
+      const isRlsErr =
+        String(details.statusCode ?? '') === '42501' ||
+        details.message.toLowerCase().includes('row-level security');
+      if (isRlsErr) {
+        console.error('POST_PUBLISH_ERROR', err);
+      } else {
+        console.error('UPLOAD_ERROR', err);
+      }
+      const friendly =
+        err instanceof MediaUploadError
           ? err.message
-          : 'Could not upload your media right now. Check your connection and try again.'
-      );
+          : isRlsErr
+          ? isAdmin
+            ? 'Your media uploaded, but a database permission/trigger rule (42501) blocked saving the post.'
+            : 'Could not save your post right now. Please try again in a moment.'
+          : 'Could not upload your media right now. Check your connection and try again.';
+      setError(friendly);
+      setErrorDetails(details);
       setUploadProgress(0);
     } finally {
       setUploading(false);
     }
   };
 
+  const handlePublish = () => {
+    void executePublish(false);
+  };
+
+  const handleRetryFailed = () => {
+    void executePublish(true);
+  };
+
   const displayName = profile?.display_name || user?.user_metadata?.display_name || 'You';
   const username = profile?.username || user?.user_metadata?.username || 'member';
   const currentCarouselItem = mediaItems[activePreviewIdx] ?? mediaItems[0];
+
+  const hasVideoInPost = useMemo(() => {
+    if (postMode === 'reel') return Boolean(reelItem);
+    return mediaItems.some((m) => m.kind === 'video');
+  }, [mediaItems, postMode, reelItem]);
+
+  const maxClipSec = useMemo(() => {
+    if (postMode === 'reel') {
+      return Math.min(90, Math.max(1, Math.round(reelItem?.durationSec || 60)));
+    }
+    const videoDur = mediaItems.find((m) => m.kind === 'video')?.durationSec;
+    if (videoDur && videoDur > 0) {
+      return Math.min(90, Math.max(1, Math.round(videoDur)));
+    }
+    return 30;
+  }, [mediaItems, postMode, reelItem?.durationSec]);
 
   return (
     <MobileShell withBottomNavPadding>
@@ -705,7 +1022,7 @@ export function CreatePost() {
                 </h2>
                 <p className="text-sm text-[#525266] dark:text-[#B4B4C7]">
                   {postMode === 'reel'
-                    ? 'Pick or record a vertical video up to 60 seconds (max 50 MB).'
+                    ? `Pick or record a vertical video up to 60 seconds (max ${mediaLimits.videoMB} MB).`
                     : 'Select up to 10 photos or videos, reorder slides, tag friends, and add music.'}
                 </p>
               </div>
@@ -793,6 +1110,8 @@ export function CreatePost() {
                   {postMode === 'reel' && reelItem ? (
                     <video
                       src={reelItem.previewUrl}
+                      poster={reelItem.thumbnailPreviewUrl}
+                      preload="metadata"
                       controls
                       autoPlay
                       playsInline
@@ -801,6 +1120,8 @@ export function CreatePost() {
                   ) : currentCarouselItem?.kind === 'video' ? (
                     <video
                       src={currentCarouselItem.previewUrl}
+                      poster={currentCarouselItem.thumbnailPreviewUrl}
+                      preload="metadata"
                       controls
                       playsInline
                       className="h-full w-full object-cover"
@@ -910,74 +1231,91 @@ export function CreatePost() {
                 </div>
               )}
 
-              {/* Music attachment for photo/carousel posts */}
-              {postMode === 'post' && currentCarouselItem?.kind === 'image' && (
+              {/* Soundstripe Music Attachment (for Posts & Reels) */}
+              {musicEnabled && (
                 <div className="space-y-2">
-                  {attachedSong ? (
-                    <div className="flex items-center justify-between gap-3 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-3">
+                  {musicSelection ? (
+                    <div className="flex items-center justify-between gap-2.5 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 p-3">
                       <button
                         type="button"
                         onClick={() => {
-                          if (!songAudioRef.current) return;
                           if (songAudioPlaying) {
-                            songAudioRef.current.pause();
-                            setSongAudioPlaying(false);
+                            pauseCurrentMusic();
                           } else {
-                            songAudioRef.current.src = attachedSong.audioUrl;
-                            songAudioRef.current.volume = 1.0;
-                            songAudioRef.current.play().catch(() => {});
-                            setSongAudioPlaying(true);
+                            void startAudioSegment({
+                              key: 'create-post-preview',
+                              previewUrl: musicSelection.track.previewUrl,
+                              songId: musicSelection.track.id,
+                              startSec: musicSelection.start_sec,
+                              clipSec: musicSelection.clip_sec,
+                              volume: musicSelection.music_volume,
+                              muted: false,
+                              loop: true,
+                              maxPreviewSec: 90,
+                            });
                           }
                         }}
-                        className="flex items-center gap-3 min-w-0 text-left cursor-pointer"
+                        className="flex min-w-0 flex-1 items-center gap-3 text-left cursor-pointer"
                       >
-                        <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-xl bg-brand-gradient flex items-center justify-center text-white">
-                          {songAudioPlaying ? <Pause size={15} /> : <Play size={15} />}
+                        <div className="relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-brand-gradient text-white">
+                          {songAudioPlaying ? <Pause size={15} /> : <Play size={15} className="ml-0.5" />}
                         </div>
                         <div className="min-w-0">
                           <p className="truncate text-xs font-bold text-emerald-600 dark:text-emerald-400">
-                            🎵 {attachedSong.title}
+                            {musicSelection.track.title}
                           </p>
                           <p className="truncate text-[11px] text-[#76768C] dark:text-[#9898B0]">
-                            {attachedSong.artist}
+                            {musicSelection.track.artist} · {musicSelection.clip_sec}s
                           </p>
                         </div>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          songAudioRef.current?.pause();
-                          setSongAudioPlaying(false);
-                          setAttachedSong(null);
-                        }}
-                        className="flex h-8 w-8 items-center justify-center rounded-full text-[#76768C]"
-                      >
-                        <X size={15} />
-                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            stopAllMusic();
+                            setShowMusicPicker(true);
+                          }}
+                          className="min-h-[34px] rounded-full border border-black/10 dark:border-white/15 px-3 text-[11px] font-bold hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            stopAllMusic();
+                            setMusicSelection(null);
+                          }}
+                          aria-label="Remove music"
+                          className="flex h-8 w-8 items-center justify-center rounded-full text-[#76768C] hover:text-rose-500 cursor-pointer"
+                        >
+                          <X size={15} />
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <button
                       type="button"
-                      onClick={() => setShowSongPicker(true)}
+                      onClick={() => setShowMusicPicker(true)}
                       className="flex min-h-[46px] w-full items-center justify-between rounded-2xl border border-dashed border-[#EC4899]/50 bg-[#EC4899]/5 px-4 text-xs font-bold text-[#EC4899] hover:bg-[#EC4899]/10 cursor-pointer"
                     >
                       <span className="flex items-center gap-2">
                         <Music size={16} />
-                        <span>Add Song (Online &amp; Local Audio)</span>
+                        <span>Add Music</span>
                       </span>
                       <span className="rounded-lg bg-[#EC4899] px-2.5 py-1 text-[11px] text-white font-bold">
-                        + Add Music
+                        + Add Song
                       </span>
                     </button>
                   )}
                 </div>
               )}
 
-              {postMode === 'reel' && (
+              {postMode === 'reel' && !musicSelection && (
                 <div className="space-y-1.5">
                   <label htmlFor="audio-title" className="flex items-center gap-1.5 text-xs font-semibold">
                     <Music size={14} className="text-[#EC4899]" />
-                    <span>Audio Track Title</span>
+                    <span>Original Audio Label</span>
                   </label>
                   <input
                     id="audio-title"
@@ -1104,19 +1442,57 @@ export function CreatePost() {
                 </label>
               </div>
 
-              {/* Upload Progress */}
-              {uploading && (
-                <div className="space-y-1.5">
+              {/* Upload Progress (overall + per-file) */}
+              {(uploading || failedIndices.length > 0) && (
+                <div className="space-y-2 rounded-2xl border border-black/8 dark:border-white/10 bg-white dark:bg-[#15151F] p-3.5">
                   <div className="flex items-center justify-between text-xs font-medium">
-                    <span>Uploading to Theophilux Connect...</span>
-                    <span className="tabular-nums">{uploadProgress}%</span>
+                    <span>
+                      {uploading
+                        ? 'Uploading media...'
+                        : `${failedIndices.length} ${failedIndices.length === 1 ? 'file' : 'files'} failed`}
+                    </span>
+                    <span className="tabular-nums font-bold">{uploadProgress}%</span>
                   </div>
                   <div className="h-2 w-full overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
                     <div
-                      className="h-full rounded-full bg-brand-gradient transition-all duration-300"
+                      className={`h-full rounded-full transition-all duration-300 ${
+                        failedIndices.length > 0 && !uploading ? 'bg-rose-500' : 'bg-brand-gradient'
+                      }`}
                       style={{ width: `${uploadProgress}%` }}
                     />
                   </div>
+                  {postMode === 'post' && mediaItems.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      {mediaItems.map((item, idx) => (
+                        <div key={item.id} className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px] text-[#525266] dark:text-[#B4B4C7]">
+                            <span className="truncate">
+                              {item.kind === 'video' ? 'Video' : 'Photo'} {idx + 1} · {item.sizeLabel}
+                            </span>
+                            <span className="tabular-nums font-semibold">
+                              {item.uploadStatus === 'done'
+                                ? 'Done ✓'
+                                : item.uploadStatus === 'error'
+                                ? 'Failed'
+                                : `${item.uploadProgress ?? 0}%`}
+                            </span>
+                          </div>
+                          <div className="h-1 w-full overflow-hidden rounded-full bg-black/8 dark:bg-white/10">
+                            <div
+                              className={`h-full rounded-full transition-all duration-200 ${
+                                item.uploadStatus === 'error'
+                                  ? 'bg-rose-500'
+                                  : item.uploadStatus === 'done'
+                                  ? 'bg-emerald-500'
+                                  : 'bg-[#EC4899]'
+                              }`}
+                              style={{ width: `${item.uploadProgress ?? 0}%` }}
+                            />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1138,9 +1514,46 @@ export function CreatePost() {
           {error && (
             <div
               role="alert"
-              className="rounded-2xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-sm text-rose-500 dark:text-rose-300"
+              className="rounded-2xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-sm text-rose-500 dark:text-rose-300 space-y-2"
             >
-              {error}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>{error}</span>
+                {failedIndices.length > 0 && !uploading && (
+                  <button
+                    type="button"
+                    onClick={handleRetryFailed}
+                    className="min-h-[36px] shrink-0 rounded-full bg-rose-600 hover:bg-rose-500 px-3.5 py-1 text-xs font-bold text-white cursor-pointer"
+                  >
+                    Retry failed files ({failedIndices.length})
+                  </button>
+                )}
+              </div>
+
+              {isAdmin && errorDetails && (
+                <div className="pt-1 border-t border-rose-500/20">
+                  <button
+                    type="button"
+                    onClick={() => setShowErrorDetails((p) => !p)}
+                    className="text-xs font-semibold underline hover:opacity-80 cursor-pointer"
+                  >
+                    {showErrorDetails ? 'Hide details' : 'Show details'}
+                  </button>
+                  {showErrorDetails && (
+                    <div className="mt-1.5 rounded-xl bg-black/20 p-2.5 text-[11px] font-mono break-all text-rose-200 space-y-0.5">
+                      {errorDetails.statusCode !== undefined && (
+                        <p>Status: {String(errorDetails.statusCode)}</p>
+                      )}
+                      <p>Message: {errorDetails.message}</p>
+                      {String(errorDetails.statusCode ?? '') === '42501' && (
+                        <p className="pt-1 font-sans text-amber-300">
+                          Tip: Run the “Fix Post Upload &amp; Comments RLS SQL” from Admin → Dashboard in
+                          your Supabase SQL Editor.
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </main>
@@ -1234,16 +1647,25 @@ export function CreatePost() {
         </div>
       )}
 
-      <audio ref={songAudioRef} onEnded={() => setSongAudioPlaying(false)} playsInline />
-
-      {showSongPicker && (
-        <SongPickerModal
-          onSelectTrack={(track) => {
-            setAttachedSong(track);
-            setShowSongPicker(false);
-            showToast(`Attached "${track.title}" to post 🎵`, 'success');
+      {showMusicPicker && musicEnabled && (
+        <MusicPicker
+          maxClipSec={maxClipSec}
+          hasOriginalAudio={hasVideoInPost}
+          initialSelection={musicSelection}
+          onConfirm={(sel) => {
+            setMusicSelection(sel);
+            setShowMusicPicker(false);
+            showToast(`Added "${sel.track.title}" 🎵`, 'success');
           }}
-          onClose={() => setShowSongPicker(false)}
+          onRemove={
+            musicSelection
+              ? () => {
+                  setMusicSelection(null);
+                  setShowMusicPicker(false);
+                }
+              : undefined
+          }
+          onClose={() => setShowMusicPicker(false)}
         />
       )}
 

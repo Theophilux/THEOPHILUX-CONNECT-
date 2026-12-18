@@ -3,7 +3,7 @@ export const BUSINESS_NAME_PLACEHOLDER = '[YOUR NAME OR BUSINESS]';
 export const LEGAL_EMAIL_PLACEHOLDER = '[YOUR EMAIL]';
 export const LEGAL_DATE_PLACEHOLDER = '[DATE]';
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '2.0.0';
 
 export interface ChangelogRelease {
   version: string;
@@ -13,6 +13,17 @@ export interface ChangelogRelease {
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '2.0.0',
+    date: 'Major Release',
+    title: 'Welcome to Theophilux Connect v2.0 🇰🇪✨',
+    highlights: [
+      'Real-time Push Alerts 🔔 — get notified on your device for new DMs, likes, matches & live tournaments even when the app is closed.',
+      'Super Tournament 2.0 🏆 — live Home Cup Ticker, visual Knockout Bracket tree, and Gem prize pools (+40 💎 Champion, +20 💎 Finalist, +10 💎 Semi-Final).',
+      'Dating Chat Icebreakers 💘 — launch rapid Would You Rather, Vibe Check & Two Truths games right inside match chats.',
+      'Stories Studio 2.0 🎨 — fresh Kenyan gradients, new stickers & instant Super Story Frame badge overlays.',
+    ],
+  },
   {
     version: '1.0.0',
     date: 'Launch Release',

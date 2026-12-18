@@ -1,7 +1,7 @@
 import confetti from 'canvas-confetti';
-import { ArrowLeft, PartyPopper } from 'lucide-react';
+import { ArrowLeft, Bell, BellRing, CheckCircle2, ExternalLink, PartyPopper, RefreshCw, Share } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Avatar } from '../components/Avatar';
 import { GradientButton } from '../components/GradientButton';
@@ -21,6 +21,12 @@ import {
   savePendingReferral,
   WELCOME_TOUR_PENDING_KEY,
 } from '../lib/config';
+import {
+  getCurrentPushStatus,
+  requestBrowserNotificationPermissionOnly,
+  subscribeDeviceForPush,
+  type PushStatusSnapshot,
+} from '../lib/pushNotifications';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { SignUpFormData } from '../lib/types';
 import {
@@ -77,6 +83,25 @@ export function SignUpPage() {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [completed, setCompleted] = useState(false);
   const [needsEmailConfirm, setNeedsEmailConfirm] = useState(false);
+  const [pushStatus, setPushStatus] = useState<PushStatusSnapshot | null>(null);
+  const [enablingPush, setEnablingPush] = useState(false);
+  const [triedPush, setTriedPush] = useState(false);
+
+  const refreshSignUpPushStatus = useCallback(async () => {
+    const next = await getCurrentPushStatus();
+    setPushStatus(next);
+    return next;
+  }, []);
+
+  useEffect(() => {
+    if (!completed) return;
+    void refreshSignUpPushStatus();
+    const onFocus = () => {
+      void refreshSignUpPushStatus();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [completed, refreshSignUpPushStatus]);
 
   const urlRefParam =
     searchParams.get('ref') ||
@@ -322,10 +347,51 @@ export function SignUpPage() {
   };
 
   if (completed) {
+    const targetRoute = needsEmailConfirm ? '/login' : '/home';
+    const isPushAllowed =
+      Boolean(pushStatus?.isSubscribed) || pushStatus?.permission === 'granted';
+    const isIframe = pushStatus?.support === 'embedded-iframe';
+    const isIosInstall = pushStatus?.support === 'needs-ios-install';
+    const isDenied = pushStatus?.support === 'supported' && pushStatus?.permission === 'denied';
+    const canAskPush =
+      pushStatus?.support === 'supported' && !isPushAllowed && !isDenied;
+
+    const handleAllowAndEnter = async () => {
+      setEnablingPush(true);
+      try {
+        if (needsEmailConfirm) {
+          const perm = await requestBrowserNotificationPermissionOnly();
+          await refreshSignUpPushStatus();
+          if (perm === 'granted') {
+            showToast('Notifications allowed! Confirm your email then log in 🔔', 'success');
+            navigate(targetRoute, { replace: true });
+            return;
+          }
+          setTriedPush(true);
+          showToast('Please tap Allow on your browser prompt to receive alerts.', 'info');
+          return;
+        }
+
+        const next = await subscribeDeviceForPush();
+        setPushStatus(next);
+        showToast('Notifications enabled! Welcome to Theophilux Connect 🔔', 'success');
+        navigate(targetRoute, { replace: true });
+      } catch (err) {
+        setTriedPush(true);
+        await refreshSignUpPushStatus();
+        showToast(
+          err instanceof Error ? err.message : 'Allow notifications in your browser to receive alerts.',
+          'info'
+        );
+      } finally {
+        setEnablingPush(false);
+      }
+    };
+
     return (
       <MobileShell>
-        <main className="flex flex-1 flex-col items-center justify-between px-6 py-10 text-center">
-          <div className="pt-4">
+        <main className="flex flex-1 flex-col items-center justify-between px-6 py-8 text-center">
+          <div className="pt-2">
             <Logo size="sm" />
           </div>
 
@@ -333,7 +399,7 @@ export function SignUpPage() {
             initial={{ opacity: 0, scale: 0.92 }}
             animate={{ opacity: 1, scale: 1 }}
             transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-            className="my-auto flex flex-col items-center space-y-5"
+            className="my-auto flex w-full flex-col items-center space-y-4"
           >
             <Avatar
               src={form.avatarPreviewUrl}
@@ -347,23 +413,112 @@ export function SignUpPage() {
               <span>You&apos;re officially in!</span>
             </div>
 
-            <h1 className="font-display text-3xl font-extrabold tracking-tight text-balance">
+            <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-balance">
               Welcome to Theophilux Connect, {form.displayName}! 🎉
             </h1>
 
-            <p className="max-w-xs text-sm leading-relaxed text-[#525266] dark:text-[#B4B4C7]">
+            <p className="max-w-xs text-xs sm:text-sm leading-relaxed text-[#525266] dark:text-[#B4B4C7]">
               {needsEmailConfirm
                 ? 'We sent a confirmation link to your email. Confirm it, then log in to jump right in!'
                 : `Repping ${form.county} · @${form.username}`}
             </p>
+
+            {/* Pre-entry Notifications Prompt Card */}
+            <div className="w-full rounded-3xl border border-[#EC4899]/25 bg-white dark:bg-[#15151F] p-4 text-left shadow-lg space-y-2.5">
+              <div className="flex items-start gap-3">
+                <span
+                  className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl text-white ${
+                    isPushAllowed ? 'bg-emerald-500' : 'bg-brand-gradient'
+                  }`}
+                >
+                  {isPushAllowed ? <CheckCircle2 size={20} /> : <BellRing size={20} />}
+                </span>
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p className="font-display text-sm font-bold text-[#111118] dark:text-white">
+                    {isPushAllowed
+                      ? 'Notifications allowed 🔔'
+                      : isIframe
+                        ? 'Open full window for notifications'
+                        : isIosInstall
+                          ? 'Enable iPhone notifications'
+                          : isDenied
+                            ? 'Notifications are blocked in browser'
+                            : 'Allow notifications before entering'}
+                  </p>
+                  <p className="text-xs leading-relaxed text-[#76768C] dark:text-[#9898B0]">
+                    {isPushAllowed
+                      ? 'You will get instant alerts for texts, likes, comments, follows & matches even when closed.'
+                      : isIframe
+                        ? 'Your browser hides notification prompts inside the preview frame. Open the full app tab to allow alerts.'
+                        : isIosInstall
+                          ? 'After entering, tap Share → Add to Home Screen on iPhone so lock-screen alerts can turn on.'
+                          : isDenied
+                            ? 'Open your browser Site Settings → Notifications → Allow, then tap Check again.'
+                            : 'Turn on alerts so you know right away when friends text, like, comment, follow you, or start a tournament.'}
+                  </p>
+                </div>
+              </div>
+
+              {isIframe && typeof window !== 'undefined' && (
+                <a
+                  href={window.location.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-2xl border border-[#EC4899]/40 bg-[#EC4899]/10 text-xs font-bold text-[#EC4899]"
+                >
+                  <ExternalLink size={14} />
+                  <span>Open full app tab to allow</span>
+                </a>
+              )}
+
+              {isIosInstall && (
+                <p className="rounded-xl bg-black/4 dark:bg-white/6 px-3 py-2 text-[11px] font-medium text-[#525266] dark:text-[#B4B4C7]">
+                  <Share size={12} className="inline -mt-0.5 text-[#EC4899]" /> Tap Share →{' '}
+                  <span className="font-bold">Add to Home Screen</span>
+                </p>
+              )}
+
+              {isDenied && (
+                <button
+                  type="button"
+                  onClick={() => void refreshSignUpPushStatus()}
+                  className="flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-2xl border border-black/12 dark:border-white/15 text-xs font-bold cursor-pointer"
+                >
+                  <RefreshCw size={13} />
+                  <span>I allowed it — check again</span>
+                </button>
+              )}
+            </div>
           </motion.div>
 
-          <div className="w-full space-y-3">
-            <GradientButton
-              onClick={() => navigate(needsEmailConfirm ? '/login' : '/home', { replace: true })}
-            >
-              {needsEmailConfirm ? 'Go to log in' : 'Enter the app'}
-            </GradientButton>
+          <div className="w-full space-y-2.5 pt-3">
+            {canAskPush ? (
+              <>
+                <GradientButton loading={enablingPush} onClick={() => void handleAllowAndEnter()}>
+                  <span className="inline-flex items-center gap-2">
+                    <Bell size={16} />
+                    <span>
+                      {needsEmailConfirm
+                        ? 'Allow notifications & go to log in'
+                        : 'Allow notifications & enter app'}
+                    </span>
+                  </span>
+                </GradientButton>
+                {triedPush && (
+                  <button
+                    type="button"
+                    onClick={() => navigate(targetRoute, { replace: true })}
+                    className="min-h-[40px] w-full text-xs font-semibold text-[#76768C] hover:underline cursor-pointer"
+                  >
+                    {needsEmailConfirm ? 'Go to log in anyway' : 'Enter app without notifications'}
+                  </button>
+                )}
+              </>
+            ) : (
+              <GradientButton onClick={() => navigate(targetRoute, { replace: true })}>
+                {needsEmailConfirm ? 'Go to log in' : 'Enter the app'}
+              </GradientButton>
+            )}
           </div>
         </main>
       </MobileShell>

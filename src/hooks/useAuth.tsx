@@ -1,7 +1,17 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import type { Session, User } from '@supabase/supabase-js';
 import { clearAllCaches, getCached, setCached } from '../lib/cache';
 import { clearPendingReferral, getPendingReferral } from '../lib/config';
+import { clearPushLoginPromptDismissed } from '../lib/pushNotifications';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { Contact, Profile, RelationOption, ThemePreference } from '../lib/types';
 import { fetchMyFollowRequests } from './useFollow';
@@ -36,6 +46,9 @@ const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const { setThemeMode } = useTheme();
+  const setThemeModeRef = useRef(setThemeMode);
+  setThemeModeRef.current = setThemeMode;
+
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [contact, setContact] = useState<Contact | null>(null);
@@ -44,11 +57,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [profileLoading, setProfileLoading] = useState(true);
 
-  const fetchUserRecords = useCallback(async (userId: string) => {
+  const sessionRef = useRef<Session | null>(null);
+  const loadedUserIdRef = useRef<string | null>(null);
+  const inFlightUserIdRef = useRef<string | null>(null);
+
+  const fetchUserRecords = useCallback(async (userId: string, force = false) => {
     if (!isSupabaseConfigured) {
       setProfileLoading(false);
       return;
     }
+
+    if (!force && inFlightUserIdRef.current === userId) {
+      return;
+    }
+    inFlightUserIdRef.current = userId;
 
     const cacheKey = `auth_${userId}`;
     const cached = getCached<CachedAuthRecords>(cacheKey, AUTH_CACHE_MAX_AGE);
@@ -57,7 +79,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setContact(cached.contact);
       setRelation(cached.relation);
       setProfileLoading(false);
-    } else {
+    } else if (loadedUserIdRef.current !== userId) {
       setProfileLoading(true);
     }
 
@@ -73,6 +95,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (profileData?.is_banned) {
         clearAllCaches();
         await supabase.auth.signOut();
+        sessionRef.current = null;
+        loadedUserIdRef.current = null;
         setSession(null);
         setProfile(null);
         setContact(null);
@@ -117,6 +141,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       const nextContact = contactData ?? null;
       setContact(nextContact);
+      loadedUserIdRef.current = userId;
 
       setCached<CachedAuthRecords>(cacheKey, {
         profile: nextProfile,
@@ -126,7 +151,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       const remoteTheme = settingsData?.theme as ThemePreference | undefined;
       if (remoteTheme === 'dark' || remoteTheme === 'light' || remoteTheme === 'system') {
-        setThemeMode(remoteTheme);
+        setThemeModeRef.current(remoteTheme);
       }
 
       // Sync pending follow requests badge
@@ -147,9 +172,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           );
       }
     } finally {
+      if (inFlightUserIdRef.current === userId) {
+        inFlightUserIdRef.current = null;
+      }
       setProfileLoading(false);
     }
-  }, [setThemeMode]);
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -160,31 +188,50 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    supabase.auth.getSession().then(({ data }) => {
+    const applySession = (nextSession: Session | null, event?: string) => {
       if (!mounted) return;
-      setSession(data.session ?? null);
-      if (data.session?.user) {
-        void fetchUserRecords(data.session.user.id);
-      } else {
-        setProfileLoading(false);
-      }
-      setLoading(false);
-    });
+      const prevSession = sessionRef.current;
+      sessionRef.current = nextSession;
 
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      if (!mounted) return;
-      setSession(nextSession);
-      if (nextSession?.user) {
-        void fetchUserRecords(nextSession.user.id);
+      const prevUserId = prevSession?.user?.id ?? null;
+      const nextUserId = nextSession?.user?.id ?? null;
+
+      // Avoid replacing the React session/user reference on background token refreshes
+      // or duplicate auth events for the exact same signed-in user.
+      const shouldUpdateSessionState =
+        prevUserId !== nextUserId ||
+        Boolean(prevSession) !== Boolean(nextSession) ||
+        event === 'USER_UPDATED' ||
+        event === 'SIGNED_OUT';
+
+      if (shouldUpdateSessionState) {
+        setSession(nextSession);
+      }
+
+      if (nextUserId) {
+        if (prevUserId !== nextUserId || loadedUserIdRef.current !== nextUserId || event === 'USER_UPDATED') {
+          void fetchUserRecords(nextUserId, event === 'USER_UPDATED');
+        }
       } else {
+        loadedUserIdRef.current = null;
+        inFlightUserIdRef.current = null;
         setProfile(null);
         setContact(null);
         setRelation(null);
         setProfileLoading(false);
       }
+
       setLoading(false);
+    };
+
+    supabase.auth.getSession().then(({ data }) => {
+      applySession(data.session ?? null, 'INITIAL_SESSION');
+    });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      applySession(nextSession, event);
     });
 
     return () => {
@@ -194,16 +241,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [fetchUserRecords]);
 
   const refreshProfile = useCallback(async () => {
-    if (session?.user?.id) {
-      await fetchUserRecords(session.user.id);
+    const uid = sessionRef.current?.user?.id;
+    if (uid) {
+      await fetchUserRecords(uid, true);
     }
-  }, [session?.user?.id, fetchUserRecords]);
+  }, [fetchUserRecords]);
 
   const signOut = useCallback(async () => {
     if (isSupabaseConfigured) {
       await supabase.auth.signOut();
     }
     clearAllCaches();
+    clearPushLoginPromptDismissed();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('tc:push-login-gate-reset'));
+    }
+    sessionRef.current = null;
+    loadedUserIdRef.current = null;
+    inFlightUserIdRef.current = null;
     setSession(null);
     setProfile(null);
     setContact(null);
@@ -215,27 +270,43 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setBannedSuspended(false);
   }, []);
 
+  const user = session?.user ?? null;
   const isOwner =
-    Boolean(session?.user?.email) &&
-    session!.user.email!.trim().toLowerCase() === FOUNDER_EMAIL;
+    Boolean(user?.email) && user!.email!.trim().toLowerCase() === FOUNDER_EMAIL;
+
+  const contextValue = useMemo<AuthContextValue>(
+    () => ({
+      session,
+      user,
+      profile,
+      contact,
+      relation,
+      isOwner,
+      bannedSuspended,
+      clearBannedSuspended,
+      loading,
+      profileLoading,
+      refreshProfile,
+      signOut,
+    }),
+    [
+      session,
+      user,
+      profile,
+      contact,
+      relation,
+      isOwner,
+      bannedSuspended,
+      clearBannedSuspended,
+      loading,
+      profileLoading,
+      refreshProfile,
+      signOut,
+    ]
+  );
 
   return (
-    <AuthContext.Provider
-      value={{
-        session,
-        user: session?.user ?? null,
-        profile,
-        contact,
-        relation,
-        isOwner,
-        bannedSuspended,
-        clearBannedSuspended,
-        loading,
-        profileLoading,
-        refreshProfile,
-        signOut,
-      }}
-    >
+    <AuthContext.Provider value={contextValue}>
       {children}
     </AuthContext.Provider>
   );

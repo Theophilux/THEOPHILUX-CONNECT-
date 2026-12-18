@@ -1,6 +1,6 @@
 import { Camera, ImagePlus, Trash2, ZoomIn } from 'lucide-react';
 import { useRef, useState, type ChangeEvent } from 'react';
-import { cropAndCompressSquareAvatar } from '../../lib/imageUtils';
+import { cropAndCompressSquareAvatar, isImageFile } from '../../lib/imageUtils';
 import type { SignUpFormData } from '../../lib/types';
 import { Avatar } from '../Avatar';
 import { GradientButton } from '../GradientButton';
@@ -27,7 +27,7 @@ export function SignUpStep4Avatar({ form, onChange }: Props) {
     e.target.value = '';
     if (!file) return;
 
-    if (!file.type.startsWith('image/')) {
+    if (!isImageFile(file)) {
       setFileError('Please pick a JPG, PNG, or WebP image.');
       return;
     }

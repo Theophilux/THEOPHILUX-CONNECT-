@@ -111,7 +111,8 @@ export function VoiceRecorder({ onSendVoice, onRecordingStateChange }: VoiceReco
       mr.onstop = () => {
         const elapsedSec = Math.max(1, Math.round((Date.now() - startTimeRef.current) / 1000));
         const wasCancelled = cancelledRef.current;
-        const blob = new Blob(chunksRef.current, { type: mimeRef.current });
+        const actualMime = mr.mimeType || mimeRef.current || 'audio/webm';
+        const blob = new Blob(chunksRef.current, { type: actualMime });
         cleanupStream();
 
         if (wasCancelled) return;
@@ -119,7 +120,7 @@ export function VoiceRecorder({ onSendVoice, onRecordingStateChange }: VoiceReco
           showToast('Hold the mic button to record a voice note.', 'info');
           return;
         }
-        onSendVoice(blob, Math.min(MAX_VOICE_SECONDS, elapsedSec), mimeRef.current);
+        onSendVoice(blob, Math.min(MAX_VOICE_SECONDS, elapsedSec), actualMime);
       };
 
       mediaRecorderRef.current = mr;

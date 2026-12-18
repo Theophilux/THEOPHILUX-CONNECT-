@@ -1,12 +1,13 @@
 import { ArrowLeft, Hash, Layers, Loader2, Play } from 'lucide-react';
 import { AnimatePresence } from 'motion/react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { BottomNav } from '../components/BottomNav';
 import { CommentsSheet } from '../components/CommentsSheet';
 import { MobileShell } from '../components/MobileShell';
 import { PostCard } from '../components/PostCard';
 import { useAuth } from '../hooks/useAuth';
+import { usePostMusicMap } from '../hooks/useContentMusic';
 import { useToast } from '../hooks/useToast';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { FeedPost } from '../lib/types';
@@ -28,6 +29,11 @@ export function Hashtag() {
   const [activeCommentsPost, setActiveCommentsPost] = useState<FeedPost | null>(null);
 
   const skipRef = useRef(0);
+  const hashtagPostIds = useMemo(
+    () => (viewerIndex !== null ? posts.map((p) => p.id) : []),
+    [posts, viewerIndex]
+  );
+  const { musicMap, refreshPostMusic, removePostMusicLocal } = usePostMusicMap(hashtagPostIds);
 
   const fetchHashtagPosts = useCallback(
     async (skip: number, append: boolean) => {
@@ -217,6 +223,7 @@ export function Hashtag() {
                       <img
                         src={post.media_url}
                         alt={post.caption || `Post by @${post.username}`}
+                        loading="lazy"
                         referrerPolicy="no-referrer"
                         className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                       />
@@ -266,6 +273,9 @@ export function Hashtag() {
               <div key={post.id} id={`hashtag-viewer-post-${idx}`}>
                 <PostCard
                   post={post}
+                  musicAttachment={musicMap[post.id] ?? null}
+                  onMusicUpdated={refreshPostMusic}
+                  onMusicRemoved={removePostMusicLocal}
                   onToggleLike={handleToggleLike}
                   onToggleSave={handleToggleSave}
                   onOpenComments={setActiveCommentsPost}

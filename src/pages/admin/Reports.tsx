@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import { Avatar } from '../../components/Avatar';
 import { GradientButton } from '../../components/GradientButton';
 import { useToast } from '../../hooks/useToast';
+import { deleteMedia } from '../../lib/mediaDelete';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import { formatTimeAgo } from '../../lib/timeUtils';
 import type { AdminReport } from '../../lib/types';
@@ -97,6 +98,9 @@ export function AdminReports() {
           note: cleanNote,
         });
         if (error) throw error;
+        if (pending.report.post_media_url) {
+          void deleteMedia([pending.report.post_media_url]);
+        }
         showToast('Post deleted by admin', 'success');
       } else if (pending.type === 'ban_user' && pending.report.target_user_id) {
         const { error } = await supabase.rpc('admin_ban_user', {

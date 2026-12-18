@@ -13,15 +13,30 @@ import {
   X,
 } from 'lucide-react';
 import { motion } from 'motion/react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
+import { usePostMusicMap } from '../hooks/useContentMusic';
+import { useDataSaver } from '../hooks/useDataSaver';
 import { useProfileStyle } from '../hooks/useProfileStyles';
+import {
+  getAudioPlaybackState,
+  getGlobalMediaMuted,
+  pauseCurrentMusic,
+  setCurrentMusicVolume,
+  setGlobalMediaMuted,
+  startAudioSegment,
+  subscribeAudioPlayback,
+  subscribeGlobalMediaMuted,
+} from '../lib/audioPreview';
+import type { ContentMusicAttachment } from '../lib/music';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { formatTimeAgo } from '../lib/timeUtils';
 import type { FeedPost, PostTagUser } from '../lib/types';
 import { AvatarRing } from './AvatarRing';
 import { MediaCarousel } from './MediaCarousel';
+import { MusicChip } from './music/MusicChip';
+import { SoundSheet } from './music/SoundSheet';
 import { PostMenu } from './PostMenu';
 import { RichText } from './RichText';
 import { ShareSheet } from './ShareSheet';
@@ -29,6 +44,9 @@ import { VerifiedBadge } from './VerifiedBadge';
 
 interface PostCardProps {
   post: FeedPost;
+  musicAttachment?: ContentMusicAttachment | null;
+  onMusicUpdated?: (postId: string) => void;
+  onMusicRemoved?: (postId: string) => void;
   onToggleLike: (postId: string) => void;
   onToggleSave?: (postId: string) => void;
   onOpenComments: (post: FeedPost) => void;
@@ -40,6 +58,9 @@ interface PostCardProps {
 
 export function PostCard({
   post,
+  musicAttachment,
+  onMusicUpdated,
+  onMusicRemoved,
   onToggleLike,
   onToggleSave,
   onOpenComments,
@@ -50,25 +71,88 @@ export function PostCard({
 }: PostCardProps) {
   const navigate = useNavigate();
   const { user } = useAuth();
+  const { dataSaver } = useDataSaver();
   const authorStyle = useProfileStyle(post.user_id);
+
+  // If caller already batched post_music, pass [] to avoid extra query
+  const {
+    musicMap: fallbackMusicMap,
+    refreshPostMusic: fallbackRefreshMusic,
+    removePostMusicLocal: fallbackRemoveMusic,
+  } = usePostMusicMap(musicAttachment === undefined ? [post.id] : []);
+
+  const effectiveMusic =
+    musicAttachment !== undefined ? musicAttachment : (fallbackMusicMap[post.id] ?? null);
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  const [soundSheetOpen, setSoundSheetOpen] = useState(false);
   const [captionExpanded, setCaptionExpanded] = useState(false);
   const [taggedUsers, setTaggedUsers] = useState<PostTagUser[]>([]);
   const [tagsModalOpen, setTagsModalOpen] = useState(false);
 
-  // Attached Audio/Song state for photo posts
+  // Legacy [audio:title|artist|url] fallback for posts without post_music rows
   const audioMatch = post.caption?.match(/\[audio:(.*?)\|(.*?)\|(.*?)\]/);
-  const attachedSongTitle = post.audio_title || (audioMatch ? audioMatch[1] : null);
-  const attachedSongArtist = post.audio_artist || (audioMatch ? audioMatch[2] : null);
-  const attachedSongUrl = post.audio_url || (audioMatch ? audioMatch[3] : null);
+  const legacySongTitle = !effectiveMusic ? post.audio_title || (audioMatch ? audioMatch[1] : null) : null;
+  const legacySongArtist = !effectiveMusic ? post.audio_artist || (audioMatch ? audioMatch[2] : null) : null;
+  const legacySongUrl = !effectiveMusic ? post.audio_url || (audioMatch ? audioMatch[3] : null) : null;
   const displayCaption = post.caption
     ? post.caption.replace(/\[audio:(.*?)\|(.*?)\|(.*?)\]/, '').trim()
     : null;
 
+  const articleRef = useRef<HTMLElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const [audioPlaying, setAudioPlaying] = useState(false);
+  const videoPlayingRef = useRef(false);
+  const userStartedVideoRef = useRef(false);
+
+  const [legacyAudioPlaying, setLegacyAudioPlaying] = useState(false);
+  const [playback, setPlayback] = useState(() => getAudioPlaybackState());
+  const [globalMuted, setGlobalMuted] = useState(() => getGlobalMediaMuted());
+  const [unavailableAudio, setUnavailableAudio] = useState(false);
+
+  const musicKey = `post-${post.id}`;
+  const hasVideo = Boolean(
+    post.is_reel ||
+      post.media_type === 'video' ||
+      (Array.isArray(post.media) && post.media.some((m) => m.kind === 'video'))
+  );
+
+  useEffect(() => {
+    setUnavailableAudio(false);
+  }, [effectiveMusic?.song_id]);
+
+  useEffect(() => {
+    const unsubAudio = subscribeAudioPlayback(setPlayback);
+    const unsubMute = subscribeGlobalMediaMuted(setGlobalMuted);
+    return () => {
+      unsubAudio();
+      unsubMute();
+    };
+  }, []);
+
+  // Pause this post's audio when scrolled offscreen (<50% visible)
+  useEffect(() => {
+    const el = articleRef.current;
+    if (!el || (!effectiveMusic && !legacySongUrl)) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const ratio = entries[0]?.intersectionRatio ?? 0;
+        if (ratio < 0.5) {
+          if (getAudioPlaybackState().activeKey === musicKey) {
+            pauseCurrentMusic();
+          }
+          if (audioRef.current && !audioRef.current.paused) {
+            audioRef.current.pause();
+            setLegacyAudioPlaying(false);
+          }
+        }
+      },
+      { threshold: [0, 0.5] }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [effectiveMusic, legacySongUrl, musicKey]);
 
   const isMine = user?.id === post.user_id;
 
@@ -109,18 +193,107 @@ export function PostCard({
     };
   }, [post.id]);
 
-  const toggleSongPlayback = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (!audioRef.current || !attachedSongUrl) return;
+  const startSoundstripeAudio = useCallback(
+    async (explicitUserUnmute = false) => {
+      if (!effectiveMusic || unavailableAudio) return;
+      const mutedArg = hasVideo ? (explicitUserUnmute ? false : getGlobalMediaMuted()) : false;
+      await startAudioSegment({
+        key: musicKey,
+        previewUrl: null,
+        songId: effectiveMusic.song_id,
+        startSec: effectiveMusic.start_sec,
+        clipSec: effectiveMusic.clip_sec,
+        volume: effectiveMusic.music_volume,
+        muted: mutedArg,
+        loop: true,
+        maxPreviewSec: hasVideo ? 90 : 30,
+        onError: () => setUnavailableAudio(true),
+      });
+    },
+    [effectiveMusic, hasVideo, musicKey, unavailableAudio]
+  );
 
-    if (audioPlaying) {
+  const handleChipTogglePlay = async () => {
+    if (!effectiveMusic || unavailableAudio) return;
+
+    if (hasVideo) {
+      const nextMuted = !globalMuted;
+      setGlobalMediaMuted(nextMuted);
+      if (nextMuted) {
+        setCurrentMusicVolume(effectiveMusic.music_volume, true);
+      } else if (videoPlayingRef.current) {
+        if (getAudioPlaybackState().activeKey === musicKey) {
+          setCurrentMusicVolume(effectiveMusic.music_volume, false);
+        } else {
+          await startSoundstripeAudio(true);
+        }
+      } else {
+        await startSoundstripeAudio(true);
+      }
+      return;
+    }
+
+    const activePlaying = playback.activeKey === musicKey && playback.playing;
+    if (activePlaying) {
+      pauseCurrentMusic();
+    } else {
+      await startSoundstripeAudio(true);
+    }
+  };
+
+  const handleVideoPlayStateChange = useCallback(
+    (playing: boolean) => {
+      videoPlayingRef.current = playing;
+      if (!effectiveMusic || unavailableAudio) return;
+      if (playing) {
+        if (dataSaver && !userStartedVideoRef.current) return;
+        if (!getGlobalMediaMuted()) {
+          void startSoundstripeAudio(false);
+        }
+      } else if (getAudioPlaybackState().activeKey === musicKey) {
+        pauseCurrentMusic();
+      }
+    },
+    [dataSaver, effectiveMusic, musicKey, startSoundstripeAudio, unavailableAudio]
+  );
+
+  const handleVideoMuteChange = useCallback(
+    (nextMuted: boolean) => {
+      if (!effectiveMusic || unavailableAudio) return;
+      if (nextMuted) {
+        if (getAudioPlaybackState().activeKey === musicKey) {
+          setCurrentMusicVolume(effectiveMusic.music_volume, true);
+        }
+      } else if (videoPlayingRef.current) {
+        if (getAudioPlaybackState().activeKey === musicKey && getAudioPlaybackState().playing) {
+          setCurrentMusicVolume(effectiveMusic.music_volume, false);
+        } else {
+          void startSoundstripeAudio(true);
+        }
+      }
+    },
+    [effectiveMusic, musicKey, startSoundstripeAudio, unavailableAudio]
+  );
+
+  const handleVideoLoopRestart = useCallback(() => {
+    if (!effectiveMusic || unavailableAudio) return;
+    if (videoPlayingRef.current && !getGlobalMediaMuted()) {
+      void startSoundstripeAudio(false);
+    }
+  }, [effectiveMusic, startSoundstripeAudio, unavailableAudio]);
+
+  const toggleLegacySongPlayback = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!audioRef.current || !legacySongUrl) return;
+
+    if (legacyAudioPlaying) {
       audioRef.current.pause();
-      setAudioPlaying(false);
+      setLegacyAudioPlaying(false);
     } else {
       audioRef.current.volume = 1.0;
       audioRef.current
         .play()
-        .then(() => setAudioPlaying(true))
+        .then(() => setLegacyAudioPlaying(true))
         .catch(() => {});
     }
   };
@@ -135,14 +308,24 @@ export function PostCard({
       (displayCaption.length > 105 || displayCaption.split('\n').length > 2)
   );
 
+  const showSoundstripeChip = Boolean(effectiveMusic && !unavailableAudio);
+  const chipPlaying = hasVideo
+    ? playback.activeKey === musicKey && playback.playing && !globalMuted
+    : playback.activeKey === musicKey && playback.playing;
+  const chipLoading = playback.loadingKey === musicKey;
+
   return (
-    <article className="border-b border-black/6 dark:border-white/8 bg-white dark:bg-[#0B0B12]">
-      {attachedSongUrl && (
+    <article
+      ref={articleRef}
+      className="border-b border-black/6 dark:border-white/8 bg-white dark:bg-[#0B0B12]"
+    >
+      {legacySongUrl && (
         <audio
           ref={audioRef}
-          src={attachedSongUrl}
+          src={legacySongUrl}
+          controlsList="nodownload"
           loop
-          onEnded={() => setAudioPlaying(false)}
+          onEnded={() => setLegacyAudioPlaying(false)}
         />
       )}
 
@@ -224,35 +407,50 @@ export function PostCard({
         </div>
       )}
 
-      {/* Instagram Music Badge for Photo Posts with Attached Song */}
-      {attachedSongTitle && (
+      {/* Soundstripe Music Chip OR Legacy Music Badge */}
+      {showSoundstripeChip && effectiveMusic ? (
         <div className="px-4 pb-2">
-          <button
-            type="button"
-            onClick={toggleSongPlayback}
-            className="inline-flex items-center gap-2 rounded-full border border-black/8 dark:border-white/10 bg-black/[0.03] dark:bg-white/[0.06] px-3 py-1 text-xs font-semibold text-[#111118] dark:text-[#F5F5FA] hover:border-[#EC4899]/50 transition-colors cursor-pointer"
-          >
-            <Music
-              size={13}
-              className={audioPlaying ? 'text-[#EC4899] animate-pulse' : 'text-[#76768C]'}
-            />
-            <span className="truncate max-w-[210px]">
-              {attachedSongArtist} · {attachedSongTitle}
-            </span>
-
-            {audioPlaying ? (
-              <span className="flex gap-0.5 items-end h-3 ml-1">
-                <span className="w-0.5 bg-[#EC4899] animate-pulse h-full" />
-                <span className="w-0.5 bg-[#EC4899] animate-pulse h-2/3" />
-                <span className="w-0.5 bg-[#EC4899] animate-pulse h-4/5" />
-              </span>
-            ) : (
-              <span className="text-[10px] text-[#76768C] uppercase font-bold ml-1">
-                Tap to Play
-              </span>
-            )}
-          </button>
+          <MusicChip
+            title={effectiveMusic.title}
+            artist={effectiveMusic.artist_name}
+            playing={chipPlaying}
+            loading={chipLoading}
+            showPlayButton
+            variant="surface"
+            onTogglePlay={handleChipTogglePlay}
+            onOpenSoundSheet={() => setSoundSheetOpen(true)}
+          />
         </div>
+      ) : (
+        legacySongTitle && (
+          <div className="px-4 pb-2">
+            <button
+              type="button"
+              onClick={toggleLegacySongPlayback}
+              className="inline-flex items-center gap-2 rounded-full border border-black/8 dark:border-white/10 bg-black/[0.03] dark:bg-white/[0.06] px-3 py-1 text-xs font-semibold text-[#111118] dark:text-[#F5F5FA] hover:border-[#EC4899]/50 transition-colors cursor-pointer"
+            >
+              <Music
+                size={13}
+                className={legacyAudioPlaying ? 'text-[#EC4899] animate-pulse' : 'text-[#76768C]'}
+              />
+              <span className="truncate max-w-[210px]">
+                {legacySongArtist} · {legacySongTitle}
+              </span>
+
+              {legacyAudioPlaying ? (
+                <span className="flex gap-0.5 items-end h-3 ml-1">
+                  <span className="w-0.5 bg-[#EC4899] animate-pulse h-full" />
+                  <span className="w-0.5 bg-[#EC4899] animate-pulse h-2/3" />
+                  <span className="w-0.5 bg-[#EC4899] animate-pulse h-4/5" />
+                </span>
+              ) : (
+                <span className="text-[10px] text-[#76768C] uppercase font-bold ml-1">
+                  Tap to Play
+                </span>
+              )}
+            </button>
+          </div>
+        )
       )}
 
       {/* Media Carousel (Single or Multi-Slide Image/Video) */}
@@ -261,6 +459,13 @@ export function PostCard({
         fallbackUrl={post.media_url}
         fallbackType={post.media_type}
         altText={displayCaption || `Post by ${post.username}`}
+        videoOriginalVolume={showSoundstripeChip && effectiveMusic ? effectiveMusic.original_volume : 1}
+        onVideoPlayStateChange={handleVideoPlayStateChange}
+        onVideoLoopRestart={handleVideoLoopRestart}
+        onMuteStateChange={handleVideoMuteChange}
+        onUserDataSaverStart={() => {
+          userStartedVideoRef.current = true;
+        }}
         onDoubleTapLike={() => {
           if (!post.liked_by_me) {
             onToggleLike(post.id);
@@ -310,15 +515,15 @@ export function PostCard({
           </div>
 
           <div className="flex items-center gap-1 -mr-2">
-            {attachedSongUrl && (
+            {legacySongUrl && (
               <button
                 type="button"
-                onClick={toggleSongPlayback}
+                onClick={toggleLegacySongPlayback}
                 aria-label="Toggle song"
                 className="flex h-11 items-center gap-1 px-2 text-xs font-semibold text-[#EC4899] hover:opacity-80 cursor-pointer"
               >
-                {audioPlaying ? <Pause size={15} /> : <Play size={15} />}
-                <span>{audioPlaying ? 'Pause' : 'Music'}</span>
+                {legacyAudioPlaying ? <Pause size={15} /> : <Play size={15} />}
+                <span>{legacyAudioPlaying ? 'Pause' : 'Music'}</span>
               </button>
             )}
 
@@ -455,6 +660,9 @@ export function PostCard({
       {menuOpen && (
         <PostMenu
           post={post}
+          musicAttachment={effectiveMusic}
+          onMusicUpdated={onMusicUpdated ?? fallbackRefreshMusic}
+          onMusicRemoved={onMusicRemoved ?? fallbackRemoveMusic}
           onClose={() => setMenuOpen(false)}
           onToggleSave={onToggleSave}
           onPostUpdated={onPostUpdated}
@@ -466,6 +674,17 @@ export function PostCard({
 
       {/* Share Sheet */}
       {shareOpen && <ShareSheet post={post} onClose={() => setShareOpen(false)} />}
+
+      {/* Sound Details Sheet */}
+      {soundSheetOpen && effectiveMusic && (
+        <SoundSheet
+          songId={effectiveMusic.song_id}
+          initialTitle={effectiveMusic.title}
+          initialArtist={effectiveMusic.artist_name}
+          initialDurationSec={effectiveMusic.duration_sec}
+          onClose={() => setSoundSheetOpen(false)}
+        />
+      )}
     </article>
   );
 }

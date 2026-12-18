@@ -9,19 +9,29 @@ import {
   MapPin,
   MessageSquareOff,
   MessageSquarePlus,
+  Music,
   Pin,
   PinOff,
   ThumbsDown,
   Trash2,
   X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useAuth } from '../hooks/useAuth';
+import { useMusicStatus } from '../hooks/useMusicStatus';
 import { useToast } from '../hooks/useToast';
 import { buildAppShareUrl } from '../lib/cache';
+import {
+  deletePostMusic,
+  resolveSongs,
+  upsertPostMusic,
+  type ContentMusicAttachment,
+  type MusicSelectionDraft,
+} from '../lib/music';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { FeedPost } from '../lib/types';
 import { GradientButton } from './GradientButton';
+import { MusicPicker } from './music/MusicPicker';
 
 const REPORT_REASONS = [
   'Spam or misleading',
@@ -33,6 +43,9 @@ const REPORT_REASONS = [
 
 interface PostMenuProps {
   post: FeedPost;
+  musicAttachment?: ContentMusicAttachment | null;
+  onMusicUpdated?: (postId: string) => void;
+  onMusicRemoved?: (postId: string) => void;
   onClose: () => void;
   onToggleSave?: (postId: string) => void;
   onPostUpdated?: (postId: string, patch: Partial<FeedPost>) => void;
@@ -43,6 +56,9 @@ interface PostMenuProps {
 
 export function PostMenu({
   post,
+  musicAttachment = null,
+  onMusicUpdated,
+  onMusicRemoved,
   onClose,
   onToggleSave,
   onPostUpdated,
@@ -52,11 +68,41 @@ export function PostMenu({
 }: PostMenuProps) {
   const { user } = useAuth();
   const { showToast } = useToast();
+  const { enabled: musicEnabled } = useMusicStatus();
 
   const isMine = Boolean(user && user.id === post.user_id);
 
-  const [mode, setMode] = useState<'menu' | 'edit' | 'confirmDelete' | 'report'>('menu');
+  const [mode, setMode] = useState<'menu' | 'edit' | 'confirmDelete' | 'report' | 'music'>('menu');
   const [busy, setBusy] = useState(false);
+  const [initialMusicDraft, setInitialMusicDraft] = useState<MusicSelectionDraft | null>(null);
+
+  const hasVideoSlide = Boolean(
+    post.is_reel ||
+      post.media_type === 'video' ||
+      (Array.isArray(post.media) && post.media.some((m) => m.kind === 'video'))
+  );
+
+  useEffect(() => {
+    if (mode !== 'music' || !musicAttachment?.song_id) return;
+    let cancelled = false;
+    resolveSongs([musicAttachment.song_id], false)
+      .then(({ tracksById }) => {
+        if (cancelled) return;
+        const track = tracksById[musicAttachment.song_id];
+        if (!track) return;
+        setInitialMusicDraft({
+          track,
+          start_sec: musicAttachment.start_sec,
+          clip_sec: musicAttachment.clip_sec,
+          music_volume: musicAttachment.music_volume,
+          original_volume: musicAttachment.original_volume,
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, musicAttachment]);
 
   // Edit fields
   const cleanCaption = post.caption
@@ -225,6 +271,46 @@ export function PostMenu({
     }
   };
 
+  const handleRemoveMusic = async () => {
+    if (!isMine || !isSupabaseConfigured || busy) return;
+    setBusy(true);
+    try {
+      await deletePostMusic(post.id);
+      onMusicRemoved?.(post.id);
+      showToast('Music removed', 'info');
+      onClose();
+    } catch {
+      showToast('Could not remove music right now.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (mode === 'music' && musicEnabled) {
+    return (
+      <MusicPicker
+        maxClipSec={hasVideoSlide ? 90 : 30}
+        hasOriginalAudio={hasVideoSlide}
+        initialSelection={initialMusicDraft}
+        onConfirm={async (sel) => {
+          setBusy(true);
+          try {
+            await upsertPostMusic(post.id, sel);
+            onMusicUpdated?.(post.id);
+            showToast(`Updated music to "${sel.track.title}" 🎵`, 'success');
+            onClose();
+          } catch {
+            showToast('Could not update music right now.', 'error');
+          } finally {
+            setBusy(false);
+          }
+        }}
+        onRemove={musicAttachment ? handleRemoveMusic : undefined}
+        onClose={onClose}
+      />
+    );
+  }
+
   return (
     <div
       role="dialog"
@@ -251,6 +337,29 @@ export function PostMenu({
                   <Edit3 size={18} />
                   <span>Edit caption &amp; location</span>
                 </button>
+                {musicEnabled && !post.id.startsWith('local-') && !post.id.startsWith('seed-') && !post.id.startsWith('reel-') && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setMode('music')}
+                      className="flex min-h-[46px] w-full items-center gap-3 rounded-2xl px-4 text-sm font-semibold hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer"
+                    >
+                      <Music size={18} className="text-[#EC4899]" />
+                      <span>{musicAttachment ? 'Change music' : 'Add music'}</span>
+                    </button>
+                    {musicAttachment && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={handleRemoveMusic}
+                        className="flex min-h-[46px] w-full items-center gap-3 rounded-2xl px-4 text-sm font-semibold text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                      >
+                        <Trash2 size={18} />
+                        <span>Remove music</span>
+                      </button>
+                    )}
+                  </>
+                )}
                 <button
                   type="button"
                   disabled={busy}

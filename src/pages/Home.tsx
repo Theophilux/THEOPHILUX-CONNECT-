@@ -1,15 +1,17 @@
 import { ArrowUp, Heart, Loader2, RefreshCw, Send } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import { useEffect, useRef, useState, type TouchEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type TouchEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { BottomNav } from '../components/BottomNav';
 import { CommentsSheet } from '../components/CommentsSheet';
 import { GradientButton } from '../components/GradientButton';
+import { LiveTournamentBanner } from '../components/LiveTournamentBanner';
 import { Logo } from '../components/Logo';
 import { MobileShell } from '../components/MobileShell';
 import { PostCard } from '../components/PostCard';
 import { StoriesRow } from '../components/StoriesRow';
 import { StoryViewer } from '../components/StoryViewer';
+import { usePostMusicMap } from '../hooks/useContentMusic';
 import { useConversations } from '../hooks/useConversations';
 import { useFeed, type FeedTab } from '../hooks/useFeed';
 import { useNotifications } from '../hooks/useNotifications';
@@ -46,6 +48,8 @@ export function Home() {
   const [storiesRefreshTick, setStoriesRefreshTick] = useState(0);
   const [activeCommentsPost, setActiveCommentsPost] = useState<FeedPost | null>(null);
   const { totalUnread } = useConversations();
+  const postIds = useMemo(() => posts.map((p) => p.id), [posts]);
+  const { musicMap, refreshPostMusic, removePostMusicLocal } = usePostMusicMap(postIds);
 
   useEffect(() => {
     const onStoriesRefresh = () => setStoriesRefreshTick((n) => n + 1);
@@ -191,6 +195,9 @@ export function Home() {
           }
         />
 
+        {/* Live Super Tournament Banner */}
+        <LiveTournamentBanner />
+
         {/* Feed Tabs: For You | Following */}
         <div
           role="tablist"
@@ -281,6 +288,9 @@ export function Home() {
                 <PostCard
                   key={post.id}
                   post={post}
+                  musicAttachment={musicMap[post.id] ?? null}
+                  onMusicUpdated={refreshPostMusic}
+                  onMusicRemoved={removePostMusicLocal}
                   onToggleLike={toggleLike}
                   onToggleSave={toggleSave}
                   onOpenComments={setActiveCommentsPost}

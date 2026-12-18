@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { deleteMedia } from '../lib/mediaDelete';
+import { MediaUploadError, uploadMedia } from '../lib/mediaUpload';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { ChatMessage, MessageReaction } from '../lib/types';
 import { useAuth } from './useAuth';
@@ -243,31 +245,21 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
       try {
         let uploadedUrl: string | null = null;
         if (params.mediaBlob) {
-          const path = `${user.id}/chat/${Date.now()}.jpg`;
-          const { error: uploadErr } = await supabase.storage
-            .from('posts')
-            .upload(path, params.mediaBlob, { upsert: false, contentType: 'image/jpeg' });
-          if (uploadErr) throw uploadErr;
-
-          const { data: urlData } = supabase.storage.from('posts').getPublicUrl(path);
-          uploadedUrl = urlData.publicUrl;
+          uploadedUrl = await uploadMedia(params.mediaBlob, 'chat_media', undefined, {
+            fileName: 'chat.jpg',
+          });
         }
 
         let uploadedAudioUrl: string | null = null;
         if (params.audioBlob) {
-          const isMp4 = (params.audioMimeType || '').includes('mp4');
-          const ext = isMp4 ? 'm4a' : 'webm';
-          const path = `${user.id}/voice/${Date.now()}.${ext}`;
-          const { error: audioErr } = await supabase.storage
-            .from('posts')
-            .upload(path, params.audioBlob, {
-              upsert: false,
-              contentType: params.audioMimeType || 'audio/webm',
-            });
-          if (audioErr) throw audioErr;
-
-          const { data: audioUrlData } = supabase.storage.from('posts').getPublicUrl(path);
-          uploadedAudioUrl = audioUrlData.publicUrl;
+          const mimeHint = (params.audioMimeType || params.audioBlob.type || '').toLowerCase();
+          const isMp4 = mimeHint.includes('mp4') || mimeHint.includes('m4a');
+          const isOgg = mimeHint.includes('ogg');
+          const isMpeg = mimeHint.includes('mpeg') || mimeHint.includes('mp3');
+          const ext = isMp4 ? 'm4a' : isOgg ? 'ogg' : isMpeg ? 'mp3' : 'webm';
+          uploadedAudioUrl = await uploadMedia(params.audioBlob, 'voice', undefined, {
+            fileName: `voice.${ext}`,
+          });
         }
 
         const { data: inserted, error: insertErr } = await supabase
@@ -297,13 +289,19 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
           return [...withoutTemp, saved];
         });
         notifyInboxRefresh();
-      } catch {
+      } catch (err) {
+        console.error('UPLOAD_ERROR', err);
+        if (err instanceof MediaUploadError) {
+          if (err.code === 'slow_down' || err.code === 'too_big' || err.code === 'unauthorized') {
+            showToast(err.message, 'warning');
+          }
+        }
         setMessages((prev) =>
           prev.map((m) => (m.id === tempId ? { ...m, clientStatus: 'failed' } : m))
         );
       }
     },
-    [conversationId, user]
+    [conversationId, showToast, user]
   );
 
   const sendMessage = useCallback(
@@ -419,6 +417,7 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
       }
 
       const prevList = messagesRef.current;
+      const targetMsg = prevList.find((m) => m.id === messageId);
       setMessages((prev) => prev.filter((m) => m.id !== messageId));
 
       try {
@@ -428,6 +427,9 @@ export function useMessages({ conversationId, onIncomingMessage }: UseMessagesOp
           .eq('id', messageId)
           .eq('sender_id', user.id);
         if (delErr) throw delErr;
+        if (targetMsg) {
+          void deleteMedia([targetMsg.media_url, targetMsg.audio_url]);
+        }
         notifyInboxRefresh();
       } catch {
         setMessages(prevList);

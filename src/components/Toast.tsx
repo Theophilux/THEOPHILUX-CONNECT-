@@ -6,6 +6,7 @@ export interface ToastItem {
   id: string;
   message: string;
   variant: ToastVariant;
+  actionLabel?: string;
   onAction?: () => void;
 }
 
@@ -42,17 +43,30 @@ export function Toast({ toast, onDismiss }: ToastProps) {
     <div
       role="status"
       onClick={() => {
-        if (toast.onAction) {
+        if (toast.onAction && !toast.actionLabel) {
           toast.onAction();
           onDismiss(toast.id);
         }
       }}
-      className={`pointer-events-auto flex items-start gap-3 rounded-2xl border px-4 py-3 shadow-xl backdrop-blur-md ${styles[toast.variant]} ${
-        toast.onAction ? 'cursor-pointer hover:brightness-110' : ''
+      className={`pointer-events-auto flex items-center gap-3 rounded-2xl border px-4 py-3 shadow-xl backdrop-blur-md ${styles[toast.variant]} ${
+        toast.onAction && !toast.actionLabel ? 'cursor-pointer hover:brightness-110' : ''
       }`}
     >
-      <Icon size={18} className={`mt-0.5 shrink-0 ${iconColor[toast.variant]}`} aria-hidden="true" />
+      <Icon size={18} className={`shrink-0 ${iconColor[toast.variant]}`} aria-hidden="true" />
       <p className="flex-1 text-sm font-medium leading-snug">{toast.message}</p>
+      {toast.onAction && toast.actionLabel && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            toast.onAction?.();
+            onDismiss(toast.id);
+          }}
+          className="shrink-0 rounded-full bg-[#EC4899] px-3 py-1 text-xs font-bold text-white hover:brightness-110 cursor-pointer"
+        >
+          {toast.actionLabel}
+        </button>
+      )}
       <button
         type="button"
         onClick={(e) => {

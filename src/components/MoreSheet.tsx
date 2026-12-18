@@ -53,6 +53,8 @@ export function MoreSheet({
   const [loggingOut, setLoggingOut] = useState(false);
 
   const pushedHistoryRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const touchStartYRef = useRef<number | null>(null);
   const [dragOffsetY, setDragOffsetY] = useState(0);
@@ -70,29 +72,26 @@ export function MoreSheet({
     }
   }, [open]);
 
-  const dismiss = useCallback(
-    (popHistory = true) => {
-      setDragOffsetY(0);
-      if (popHistory && pushedHistoryRef.current) {
-        pushedHistoryRef.current = false;
-        window.history.back();
-      } else {
-        pushedHistoryRef.current = false;
-      }
-      onClose();
-    },
-    [onClose]
-  );
+  const dismiss = useCallback((popHistory = true) => {
+    setDragOffsetY(0);
+    if (popHistory && pushedHistoryRef.current) {
+      pushedHistoryRef.current = false;
+      window.history.back();
+    } else {
+      pushedHistoryRef.current = false;
+    }
+    onCloseRef.current();
+  }, []);
 
   const navigateFromSheet = useCallback(
     (to: string) => {
       const replaceCurrent = pushedHistoryRef.current;
       pushedHistoryRef.current = false;
       setDragOffsetY(0);
-      onClose();
+      onCloseRef.current();
       navigate(to, { replace: replaceCurrent });
     },
-    [navigate, onClose]
+    [navigate]
   );
 
   useEffect(() => {
@@ -104,7 +103,7 @@ export function MoreSheet({
       if (pushedHistoryRef.current) {
         pushedHistoryRef.current = false;
         setDragOffsetY(0);
-        onClose();
+        onCloseRef.current();
       }
     };
 
@@ -112,7 +111,7 @@ export function MoreSheet({
     return () => {
       window.removeEventListener('popstate', handlePopState);
     };
-  }, [open, onClose]);
+  }, [open]);
 
   const handleTouchStart = (e: TouchEvent<HTMLDivElement>) => {
     const scrollTop = scrollContainerRef.current?.scrollTop ?? 0;

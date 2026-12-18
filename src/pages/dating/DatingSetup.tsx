@@ -17,7 +17,8 @@ import {
   DATING_INTERESTS,
   DATING_RULES,
 } from '../../lib/datingConstants';
-import { compressChatImage } from '../../lib/imageUtils';
+import { compressChatImage, isImageFile, readFileAsObjectOrDataUrl } from '../../lib/imageUtils';
+import { MediaUploadError, uploadMedia } from '../../lib/mediaUpload';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import type { DatingGender, DatingIntent, DatingProfile } from '../../lib/types';
 
@@ -102,33 +103,32 @@ export function DatingSetup({
       const uploadedUrls: string[] = [];
       for (let i = 0; i < toProcess.length; i += 1) {
         const file = toProcess[i];
-        if (!file.type.startsWith('image/')) continue;
+        if (!isImageFile(file)) continue;
 
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result));
-          reader.onerror = () => reject(new Error('Read error'));
-          reader.readAsDataURL(file);
-        });
+        const { src, revoke } = await readFileAsObjectOrDataUrl(file);
+        try {
+          const { blob, previewUrl } = await compressChatImage(src);
+          URL.revokeObjectURL(previewUrl);
 
-        const { blob, previewUrl } = await compressChatImage(dataUrl);
-        URL.revokeObjectURL(previewUrl);
-
-        const path = `${user.id}/dating/${Date.now()}_${i}.jpg`;
-        const { error: uploadErr } = await supabase.storage
-          .from('posts')
-          .upload(path, blob, { upsert: false, contentType: 'image/jpeg' });
-        if (uploadErr) throw uploadErr;
-
-        const { data: urlData } = supabase.storage.from('posts').getPublicUrl(path);
-        uploadedUrls.push(urlData.publicUrl);
+          const publicUrl = await uploadMedia(blob, 'dating_photo', undefined, {
+            fileName: `dating-${i}.jpg`,
+          });
+          uploadedUrls.push(publicUrl);
+        } finally {
+          revoke();
+        }
       }
 
       if (uploadedUrls.length > 0) {
         setPhotos((prev) => [...prev, ...uploadedUrls].slice(0, 6));
       }
-    } catch {
-      setError('Could not upload photo right now. Check your connection and try again.');
+    } catch (err) {
+      console.error('UPLOAD_ERROR', err);
+      setError(
+        err instanceof MediaUploadError
+          ? err.message
+          : 'Could not upload photo right now. Check your connection and try again.'
+      );
     } finally {
       setUploadingPhoto(false);
     }

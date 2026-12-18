@@ -67,12 +67,13 @@ export function useIsAdultUser() {
 
 export function useDatingProfile() {
   const { user } = useAuth();
+  const userId = user?.id ?? null;
   const [datingProfile, setDatingProfile] = useState<DatingProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const fetchMyDatingProfile = useCallback(async () => {
-    if (!user || !isSupabaseConfigured) {
+    if (!userId || !isSupabaseConfigured) {
       setDatingProfile(null);
       setLoading(false);
       return;
@@ -86,7 +87,7 @@ export function useDatingProfile() {
         .select(
           'user_id, is_active, gender, show_me, intent, headline, about, interests, photos, min_age, max_age, same_county_only'
         )
-        .eq('user_id', user.id)
+        .eq('user_id', userId)
         .maybeSingle();
 
       if (fetchErr) throw fetchErr;
@@ -96,7 +97,7 @@ export function useDatingProfile() {
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [userId]);
 
   useEffect(() => {
     fetchMyDatingProfile();
@@ -180,6 +181,7 @@ export function useDatingProfile() {
 
 export function useDatingDiscover(enabled: boolean) {
   const { user } = useAuth();
+  const userId = user?.id ?? null;
   const [cards, setCards] = useState<DatingCandidate[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -190,7 +192,7 @@ export function useDatingDiscover(enabled: boolean) {
 
   const loadCandidates = useCallback(
     async (append = false) => {
-      if (!enabled || !user || !isSupabaseConfigured) {
+      if (!enabled || !userId || !isSupabaseConfigured) {
         setLoading(false);
         return;
       }
@@ -239,7 +241,7 @@ export function useDatingDiscover(enabled: boolean) {
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [enabled, user]
+    [enabled, userId]
   );
 
   useEffect(() => {
@@ -374,12 +376,13 @@ export function useDatingDiscover(enabled: boolean) {
 
 export function useDatingMatches(enabled: boolean) {
   const { user } = useAuth();
+  const userId = user?.id ?? null;
   const [matches, setMatches] = useState<DatingMatch[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const loadMatches = useCallback(async () => {
-    if (!enabled || !user || !isSupabaseConfigured) {
+    if (!enabled || !userId || !isSupabaseConfigured) {
       setMatches([]);
       setLoading(false);
       return;
@@ -413,7 +416,7 @@ export function useDatingMatches(enabled: boolean) {
     } finally {
       setLoading(false);
     }
-  }, [enabled, user]);
+  }, [enabled, userId]);
 
   useEffect(() => {
     loadMatches();

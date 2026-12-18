@@ -50,6 +50,7 @@ import { TextInput } from '../components/TextInput';
 import { TitleChip } from '../components/TitleChip';
 import { VerifiedBadge } from '../components/VerifiedBadge';
 import { useAuth } from '../hooks/useAuth';
+import { usePostMusicMap } from '../hooks/useContentMusic';
 import { notifyInboxRefresh } from '../hooks/useConversations';
 import { useIsAdultUser } from '../hooks/useDating';
 import {
@@ -60,11 +61,27 @@ import {
   unfollowUser,
 } from '../hooks/useFollow';
 import { seedProfileStyles, useProfileStyle } from '../hooks/useProfileStyles';
+import { isFounderIdentity, useSuperProgress } from '../hooks/useSuperPerks';
+import { getSuperPerkById } from '../lib/superPerks';
 import { useToast } from '../hooks/useToast';
 import { buildAppShareUrl } from '../lib/cache';
+import { deleteMedia } from '../lib/mediaDelete';
 import { fetchCaptionPermissions } from '../lib/captionThis';
-import { cropAndCompressSquareAvatar } from '../lib/imageUtils';
+import {
+  cropAndCompressSquareAvatar,
+  isImageFile,
+  readFileAsObjectOrDataUrl,
+} from '../lib/imageUtils';
+import { ensureFreshSessionUserId, MediaUploadError } from '../lib/mediaUpload';
 import { getBadgesForCount } from '../lib/levels';
+import {
+  getSeedFeedPostsForUser,
+  getSeedFollowList,
+  getSeedProfileStats,
+  getSeedUserRecord,
+  isSeedUserId,
+  toSeedProfile,
+} from '../lib/seedUsers200';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type {
   FeedPost,
@@ -111,12 +128,21 @@ export function Profile() {
   const navigate = useNavigate();
 
   const { user, isOwner, refreshProfile } = useAuth();
+  const userId = user?.id ?? null;
   const { ready: adultReady, isAdult } = useIsAdultUser();
   const { showToast } = useToast();
 
-  const targetUserId = paramUserId || user?.id || '';
-  const isOwnProfile = Boolean(user && targetUserId === user.id);
+  const targetUserId = paramUserId || userId || '';
+  const isOwnProfile = Boolean(userId && targetUserId === userId);
   const [hasAdminAccess, setHasAdminAccess] = useState(isOwner);
+  const targetSuperProgress = useSuperProgress(targetUserId || null, {
+    isFounder: isFounderIdentity({
+      isOwner: isOwnProfile && isOwner,
+      username: isOwnProfile && isOwner ? 'theophilux' : undefined,
+    }),
+  });
+  const activeProfileTheme = getSuperPerkById(targetSuperProgress?.active_profile_theme);
+  const activeSuperBadge = getSuperPerkById(targetSuperProgress?.active_super_badge);
 
   const initialTabParam = searchParams.get('tab');
   const [activeTab, setActiveTab] = useState<ProfileTab>(
@@ -136,7 +162,7 @@ export function Profile() {
   }, [isOwnProfile, searchParams]);
 
   useEffect(() => {
-    if (!isOwnProfile || !user || !isSupabaseConfigured) {
+    if (!isOwnProfile || !userId || !isSupabaseConfigured) {
       setHasAdminAccess(false);
       return;
     }
@@ -156,7 +182,7 @@ export function Profile() {
     return () => {
       active = false;
     };
-  }, [isOwnProfile, isOwner, user]);
+  }, [isOwnProfile, isOwner, userId]);
 
   const [profile, setProfile] = useState<Profile | null>(null);
   const [relation, setRelation] = useState<RelationOption | null>(null);
@@ -171,6 +197,7 @@ export function Profile() {
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [isSeedFallback, setIsSeedFallback] = useState(false);
 
   const [relStatus, setRelStatus] = useState<RelationshipStatus>({
     status: 'none',
@@ -213,13 +240,46 @@ export function Profile() {
   const viewerItemRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const loadProfileData = useCallback(async () => {
-    if (!targetUserId || !isSupabaseConfigured) {
+    if (!targetUserId) {
+      setLoading(false);
+      return;
+    }
+
+    const loadSeedFallback = () => {
+      const seedProf = toSeedProfile(targetUserId);
+      if (!seedProf) return false;
+      const seedRec = getSeedUserRecord(targetUserId);
+      const seedPosts = getSeedFeedPostsForUser(targetUserId);
+      const seedStats = getSeedProfileStats(targetUserId);
+      setIsSeedFallback(true);
+      setProfile(seedProf);
+      setRelation(seedProf.relation ?? null);
+      setStats({ ...seedStats, posts_count: seedPosts.length });
+      setPosts(seedPosts);
+      setCompletedChallengesCount((seedRec?.num ?? 1) % 6);
+      setWhatsappNumber(seedRec?.whatsapp ?? null);
+      setRelStatus({ status: 'none', can_view: true, is_private: false });
+      seedProfileStyles([
+        {
+          id: seedProf.id,
+          ring_style: seedProf.ring_style,
+          custom_title: seedProf.custom_title,
+        },
+      ]);
+      return true;
+    };
+
+    if (!isSupabaseConfigured) {
+      if (!loadSeedFallback()) {
+        setError('This profile could not be found.');
+      }
       setLoading(false);
       return;
     }
 
     setLoading(true);
     setError(null);
+    setIsSeedFallback(false);
 
     try {
       const [profileRes, statsRes, postsRes, submissionsRes, relRes] = await Promise.all([
@@ -244,13 +304,17 @@ export function Profile() {
           .from('challenge_submissions')
           .select('challenge_id', { count: 'exact', head: true })
           .eq('user_id', targetUserId),
-        !isOwnProfile && user
+        !isOwnProfile && userId
           ? fetchRelationshipStatus(targetUserId).catch(() => null)
           : Promise.resolve(null),
       ]);
 
       if (profileRes.error) throw profileRes.error;
       if (!profileRes.data) {
+        if (loadSeedFallback()) {
+          setLoading(false);
+          return;
+        }
         setError('This profile could not be found.');
         setLoading(false);
         return;
@@ -319,11 +383,13 @@ export function Profile() {
       const rawWa = contactRow?.whatsapp ? String(contactRow.whatsapp).trim() : '';
       setWhatsappNumber(rawWa || null);
     } catch {
-      setError('Could not load this profile right now.');
+      if (!loadSeedFallback()) {
+        setError('Could not load this profile right now.');
+      }
     } finally {
       setLoading(false);
     }
-  }, [isOwnProfile, targetUserId, user]);
+  }, [isOwnProfile, targetUserId, userId]);
 
   useEffect(() => {
     loadProfileData();
@@ -434,8 +500,33 @@ export function Profile() {
     return sortedPosts;
   }, [activeTab, reelPosts, savedPosts, sortedPosts, taggedPosts]);
 
+  const viewerPostIds = useMemo(
+    () => (viewerPostId ? activeGridPosts.map((p) => p.id) : []),
+    [activeGridPosts, viewerPostId]
+  );
+  const {
+    musicMap: viewerMusicMap,
+    refreshPostMusic,
+    removePostMusicLocal,
+  } = usePostMusicMap(viewerPostIds);
+
   const handleToggleFollow = async () => {
-    if (!user || !profile || !stats || isOwnProfile || followBusy || !isSupabaseConfigured) return;
+    if (!user || !profile || !stats || isOwnProfile || followBusy) return;
+
+    if (isSeedFallback || !isSupabaseConfigured) {
+      const nextFollowing = relStatus.status !== 'following';
+      setRelStatus({ ...relStatus, status: nextFollowing ? 'following' : 'none', can_view: true });
+      setStats({
+        ...stats,
+        i_follow: nextFollowing,
+        followers_count: Math.max(0, stats.followers_count + (nextFollowing ? 1 : -1)),
+      });
+      showToast(
+        nextFollowing ? `Following @${profile.username} 💜` : `Unfollowed @${profile.username}`,
+        'info'
+      );
+      return;
+    }
 
     const prevStats = stats;
     const prevRel = relStatus;
@@ -487,6 +578,10 @@ export function Profile() {
 
   const handleMessageUser = async () => {
     if (!user || !profile || isOwnProfile || messageBusy || !isSupabaseConfigured) return;
+    if (isSeedFallback) {
+      showToast('Run the Seed 200 SQL in Admin -> Seed 200 to unlock live DMs with this member.', 'info');
+      return;
+    }
 
     setMessageBusy(true);
     try {
@@ -517,7 +612,7 @@ export function Profile() {
   };
 
   const openFollowList = async (type: 'followers' | 'following') => {
-    if (!targetUserId || !user || !isSupabaseConfigured) return;
+    if (!targetUserId || !user) return;
     if (!isOwnProfile && relStatus.is_private && !relStatus.can_view) {
       showToast('This account is private 🔒. Follow to see their connections.', 'info');
       return;
@@ -525,6 +620,13 @@ export function Profile() {
     setListSheetType(type);
     setListLoading(true);
     setListPeople([]);
+
+    if (isSeedFallback || !isSupabaseConfigured) {
+      const seedList = getSeedFollowList(targetUserId, type);
+      setListPeople(seedList);
+      setListLoading(false);
+      return;
+    }
 
     try {
       const columnToSelect = type === 'followers' ? 'follower_id' : 'following_id';
@@ -539,7 +641,11 @@ export function Profile() {
 
       const ids = (followRows ?? []).map((r) => String((r as Record<string, unknown>)[columnToSelect]));
       if (ids.length === 0) {
-        setListPeople([]);
+        if (isSeedUserId(targetUserId)) {
+          setListPeople(getSeedFollowList(targetUserId, type));
+        } else {
+          setListPeople([]);
+        }
         return;
       }
 
@@ -561,7 +667,11 @@ export function Profile() {
       setListFollowStatus(nextMap);
       setListPeople(mapped);
     } catch {
-      showToast('Could not load list right now.', 'error');
+      if (isSeedUserId(targetUserId)) {
+        setListPeople(getSeedFollowList(targetUserId, type));
+      } else {
+        showToast('Could not load list right now.', 'error');
+      }
     } finally {
       setListLoading(false);
     }
@@ -627,22 +737,22 @@ export function Profile() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
+    if (!isImageFile(file)) {
       showToast('Choose a JPG, PNG, or WebP image.', 'error');
       return;
     }
 
     try {
-      const reader = new FileReader();
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = () => reject(new Error('Read failed'));
-        reader.readAsDataURL(file);
-      });
-      const { blob, previewUrl } = await cropAndCompressSquareAvatar(dataUrl);
-      setEditAvatarBlob(blob);
-      setEditAvatarPreview(previewUrl);
-    } catch {
+      const { src, revoke } = await readFileAsObjectOrDataUrl(file);
+      try {
+        const { blob, previewUrl } = await cropAndCompressSquareAvatar(src);
+        setEditAvatarBlob(blob);
+        setEditAvatarPreview(previewUrl);
+      } finally {
+        revoke();
+      }
+    } catch (err) {
+      console.error('UPLOAD_ERROR', err);
       showToast('Could not prepare that image.', 'error');
     }
   };
@@ -660,7 +770,8 @@ export function Profile() {
       let nextAvatarUrl = profile.avatar_url;
 
       if (editAvatarBlob) {
-        const path = `${user.id}/avatar.jpg`;
+        const freshUserId = await ensureFreshSessionUserId(false);
+        const path = `${freshUserId}/avatar.jpg`;
         const { error: uploadErr } = await supabase.storage
           .from('avatars')
           .upload(path, editAvatarBlob, { upsert: true, contentType: 'image/jpeg' });
@@ -696,8 +807,14 @@ export function Profile() {
       await loadProfileData();
       setEditOpen(false);
       showToast('Profile updated! ✨', 'success');
-    } catch {
-      showToast('Could not save your changes right now.', 'error');
+    } catch (err) {
+      console.error('UPLOAD_ERROR', err);
+      showToast(
+        err instanceof MediaUploadError
+          ? err.message
+          : 'Could not save your changes right now.',
+        'error'
+      );
     } finally {
       setSavingProfile(false);
     }
@@ -744,7 +861,7 @@ export function Profile() {
   };
 
   const handlePostToggleLike = async (postId: string) => {
-    if (!user || !isSupabaseConfigured) return;
+    if (!user) return;
     const target = activeGridPosts.find((p) => p.id === postId);
     if (!target) return;
 
@@ -763,6 +880,8 @@ export function Profile() {
     setPosts(applyPatch);
     setTaggedPosts(applyPatch);
     setSavedPosts(applyPatch);
+
+    if (isSeedFallback || !isSupabaseConfigured) return;
 
     try {
       if (nextLiked) {
@@ -822,6 +941,8 @@ export function Profile() {
   const handleDeletePost = async (postId: string) => {
     if (!user || !isSupabaseConfigured) return;
     const prevPosts = posts;
+    const targetPost =
+      prevPosts.find((p) => p.id === postId) || savedPosts.find((p) => p.id === postId);
     setPosts((prev) => prev.filter((p) => p.id !== postId));
     setSavedPosts((prev) => prev.filter((p) => p.id !== postId));
     if (stats) {
@@ -835,6 +956,12 @@ export function Profile() {
         .eq('id', postId)
         .eq('user_id', user.id);
       if (delErr) throw delErr;
+      if (targetPost) {
+        void deleteMedia([
+          targetPost.media_url,
+          ...(targetPost.media?.map((m) => m.url) ?? []),
+        ]);
+      }
       showToast('Post deleted', 'info');
     } catch {
       setPosts(prevPosts);
@@ -1013,9 +1140,22 @@ export function Profile() {
           </div>
         ) : (
           <main className="space-y-5">
-            {/* Profile Header */}
+            {/* Profile Header (Upgraded when user equips a Super Profile Theme!) */}
             <section className="px-5 pt-5 space-y-4">
-              <div className="flex flex-col items-center text-center space-y-3">
+              <div
+                className={`flex flex-col items-center text-center space-y-3 ${
+                  activeProfileTheme?.containerClass
+                    ? `rounded-3xl p-5 shadow-2xl ${activeProfileTheme.containerClass}`
+                    : ''
+                }`}
+              >
+                {activeProfileTheme && (
+                  <div className="flex items-center gap-1.5 rounded-full bg-black/30 px-3 py-1 text-[10.5px] font-extrabold uppercase tracking-widest text-amber-200 backdrop-blur-md">
+                    <Crown size={11} />
+                    <span>{activeProfileTheme.name} Super Profile</span>
+                  </div>
+                )}
+
                 <ProfileAvatarWithRing
                   userId={profile.id}
                   src={profile.avatar_url}
@@ -1024,15 +1164,33 @@ export function Profile() {
                 />
 
                 <div className="space-y-1">
-                  <h2 className="flex items-center justify-center gap-1.5 font-display text-xl font-bold">
+                  <h2
+                    className={`flex items-center justify-center gap-1.5 font-display text-xl font-bold ${
+                      activeProfileTheme ? 'text-white drop-shadow-sm' : ''
+                    }`}
+                  >
                     <span>{profile.display_name}</span>
                     {profile.is_verified && <VerifiedBadge size={17} />}
+                    {activeSuperBadge && (
+                      <span
+                        title={activeSuperBadge.name}
+                        className="inline-flex items-center gap-1 rounded-full bg-black/30 px-2 py-0.5 text-xs font-extrabold text-amber-200"
+                      >
+                        {activeSuperBadge.emoji}
+                      </span>
+                    )}
                   </h2>
                   <ProfileTitleDisplay
                     userId={profile.id}
                     fallbackTitle={profile.custom_title}
                   />
-                  <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs text-[#525266] dark:text-[#9898B0]">
+                  <div
+                    className={`flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs ${
+                      activeProfileTheme
+                        ? 'text-white/85'
+                        : 'text-[#525266] dark:text-[#9898B0]'
+                    }`}
+                  >
                     <span>@{profile.username}</span>
                     {profile.county && (
                       <>
@@ -1051,6 +1209,22 @@ export function Profile() {
                   </div>
                 </div>
 
+                {(targetSuperProgress?.tournament_points ?? 0) > 0 && (
+                  <div
+                    className={`flex items-center justify-center gap-3 rounded-full px-3.5 py-1 text-[11px] font-bold tabular-nums ${
+                      activeProfileTheme
+                        ? 'bg-black/30 text-amber-200 backdrop-blur-md'
+                        : 'bg-amber-500/12 text-[#F59E0B]'
+                    }`}
+                  >
+                    <span>🏆 {targetSuperProgress?.tournament_points.toLocaleString()} pts</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{targetSuperProgress?.tournaments_won ?? 0} wins</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{targetSuperProgress?.finals_reached ?? 0} finals</span>
+                  </div>
+                )}
+
                 {relation && (
                   <div className="w-full max-w-[230px]">
                     <Chip emoji={relation.emoji} label={relation.label} selected />
@@ -1059,16 +1233,43 @@ export function Profile() {
 
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
                   <LevelBadge xp={profile.xp} />
-                  <span className="text-xs font-semibold text-[#525266] dark:text-[#B4B4C7] tabular-nums">
+                  <span
+                    className={`text-xs font-semibold tabular-nums ${
+                      activeProfileTheme
+                        ? 'text-white/90'
+                        : 'text-[#525266] dark:text-[#B4B4C7]'
+                    }`}
+                  >
                     {completedChallengesCount}{' '}
                     {completedChallengesCount === 1 ? 'challenge' : 'challenges'} completed
                   </span>
                 </div>
 
                 {profile.bio && (
-                  <p className="max-w-sm text-sm leading-relaxed text-[#111118] dark:text-[#E8E8F2]">
-                    <RichText text={profile.bio} allowLinks />
+                  <p
+                    className={`max-w-sm text-sm leading-relaxed ${
+                      activeProfileTheme
+                        ? 'text-white/95'
+                        : 'text-[#111118] dark:text-[#E8E8F2]'
+                    }`}
+                  >
+                    <RichText text={profile.bio} allowLinks inverted={Boolean(activeProfileTheme)} />
                   </p>
+                )}
+
+                {isOwnProfile && (
+                  <button
+                    type="button"
+                    onClick={() => navigate('/games/super-tournament?tab=vault')}
+                    className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full px-3.5 text-[11.5px] font-bold transition-transform active:scale-95 cursor-pointer ${
+                      activeProfileTheme
+                        ? 'bg-white/20 text-white hover:bg-white/30 backdrop-blur-md'
+                        : 'bg-brand-gradient text-white shadow-sm'
+                    }`}
+                  >
+                    <Crown size={13} />
+                    <span>Super Vault &amp; Tournament</span>
+                  </button>
                 )}
               </div>
 
@@ -1161,25 +1362,51 @@ export function Profile() {
                     </GradientButton>
                   </div>
 
-                  {hasAdminAccess && (
+                  {isOwner && (
                     <button
                       type="button"
-                      onClick={() => navigate('/games/caption-this?tab=admin')}
-                      className="flex min-h-[60px] w-full items-center justify-between gap-3 rounded-2xl border border-[#F59E0B]/40 bg-gradient-to-r from-[#0D1B38] via-[#13264D] to-[#0D1B38] px-4 py-3 text-left text-white transition-transform active:scale-[0.99] cursor-pointer"
+                      onClick={() => navigate('/admin')}
+                      className="flex min-h-[60px] w-full items-center justify-between gap-3 rounded-2xl border border-[#EC4899]/40 bg-gradient-to-r from-[#1A0E2E] via-[#2B123F] to-[#1A0E2E] px-4 py-3 text-left text-white transition-transform active:scale-[0.99] cursor-pointer shadow-sm"
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <span
                           aria-hidden="true"
-                          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#F59E0B] text-[#061024]"
+                          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-brand-gradient text-white shadow-brand-glow"
                         >
                           <Crown size={20} />
                         </span>
                         <div className="min-w-0">
                           <p className="font-display text-sm font-bold text-white">
-                            {isOwner ? 'Founder & Owner Admin Studio' : 'Admin Studio'}
+                            Founder Admin Panel 🛡️
+                          </p>
+                          <p className="text-xs text-[#F9A8D4] truncate">
+                            Manage users, posts, stories, XP, Gems, classes, broadcasts &amp; R2
+                          </p>
+                        </div>
+                      </div>
+                      <ChevronRight size={18} className="shrink-0 text-[#F9A8D4]" />
+                    </button>
+                  )}
+
+                  {hasAdminAccess && (
+                    <button
+                      type="button"
+                      onClick={() => navigate('/games/caption-this?tab=admin')}
+                      className="flex min-h-[54px] w-full items-center justify-between gap-3 rounded-2xl border border-[#F59E0B]/40 bg-gradient-to-r from-[#0D1B38] via-[#13264D] to-[#0D1B38] px-4 py-2.5 text-left text-white transition-transform active:scale-[0.99] cursor-pointer"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <span
+                          aria-hidden="true"
+                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#F59E0B] text-[#061024]"
+                        >
+                          <Crown size={18} />
+                        </span>
+                        <div className="min-w-0">
+                          <p className="font-display text-sm font-bold text-white">
+                            Caption This! Studio
                           </p>
                           <p className="text-xs text-[#FBBF24] truncate">
-                            Create competitions, moderate, adjust points &amp; manage admins
+                            Create competitions, pick winners &amp; adjust game points
                           </p>
                         </div>
                       </div>
@@ -1518,6 +1745,9 @@ export function Profile() {
                 >
                   <PostCard
                     post={p}
+                    musicAttachment={viewerMusicMap[p.id] ?? null}
+                    onMusicUpdated={refreshPostMusic}
+                    onMusicRemoved={removePostMusicLocal}
                     onToggleLike={handlePostToggleLike}
                     onToggleSave={handlePostToggleSave}
                     onOpenComments={setActiveCommentsPost}

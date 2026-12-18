@@ -1,6 +1,6 @@
 import { Check, Copy, Home, Menu, MessageCircle, Plus, Target, X } from 'lucide-react';
 import QRCode from 'qrcode';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 import { useToast } from '../hooks/useToast';
@@ -220,16 +220,16 @@ export function BottomNav() {
       {/* Create (+) Sheet */}
       <CreateSheet
         open={createOpen}
-        onClose={() => setCreateOpen(false)}
-        onOpenStoryCreator={() => setStoryCreatorOpen(true)}
+        onClose={useCallback(() => setCreateOpen(false), [])}
+        onOpenStoryCreator={useCallback(() => setStoryCreatorOpen(true), [])}
       />
 
       {/* More Full-Height Menu Sheet */}
       <MoreSheet
         open={moreOpen}
-        onClose={() => setMoreOpen(false)}
-        onOpenCloseFriends={() => setCloseFriendsOpen(true)}
-        onOpenInviteFriends={() => setInviteModalOpen(true)}
+        onClose={useCallback(() => setMoreOpen(false), [])}
+        onOpenCloseFriends={useCallback(() => setCloseFriendsOpen(true), [])}
+        onOpenInviteFriends={useCallback(() => setInviteModalOpen(true), [])}
       />
 
       {/* Story Creator triggered from Create (+) */}

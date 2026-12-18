@@ -1,11 +1,11 @@
-import { createContext, useCallback, useContext, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
 import { Toast, type ToastItem, type ToastVariant } from '../components/Toast';
 
 interface ToastContextValue {
   showToast: (
     message: string,
     variant?: ToastVariant,
-    options?: { onAction?: () => void; durationMs?: number }
+    options?: { actionLabel?: string; onAction?: () => void; durationMs?: number }
   ) => void;
 }
 
@@ -22,10 +22,19 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     (
       message: string,
       variant: ToastVariant = 'info',
-      options?: { onAction?: () => void; durationMs?: number }
+      options?: { actionLabel?: string; onAction?: () => void; durationMs?: number }
     ) => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev.slice(-2), { id, message, variant, onAction: options?.onAction }]);
+      setToasts((prev) => [
+        ...prev.slice(-2),
+        {
+          id,
+          message,
+          variant,
+          actionLabel: options?.actionLabel,
+          onAction: options?.onAction,
+        },
+      ]);
       window.setTimeout(() => {
         dismissToast(id);
       }, options?.durationMs ?? 4200);
@@ -33,8 +42,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     [dismissToast]
   );
 
+  const contextValue = useMemo(() => ({ showToast }), [showToast]);
+
   return (
-    <ToastContext.Provider value={{ showToast }}>
+    <ToastContext.Provider value={contextValue}>
       {children}
       <div
         aria-live="polite"
